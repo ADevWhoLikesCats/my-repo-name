@@ -85,7 +85,7 @@ endforeach()
 add_custom_target(shaders ALL DEPENDS ${SHADER_BINARIES})
 
 # --- Application -------------------------------------------------------------
-option(VKENGINE_ENABLE_VALIDATION "Enable VK_LAYER_KHRONOS_validation" ON)
+option(VKENGINE_ENABLE_VALIDATION "Enable VK_LAYER_KHRONOS_validation" OFF)
 
 add_executable(vulkan_pbr_cube
     src/main.cpp

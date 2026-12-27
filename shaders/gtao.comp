@@ -30,8 +30,8 @@ layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outGtao;
 
 const float PI = 3.14159265359;
 const float HALF_PI = 1.57079632679;
-const int kSlices = 4;
-const int kSteps = 4;
+const int kSlices = 3;
+const int kSteps = 3;
 const float kRadius = 0.85;      // world-space AO radius
 const float kFalloffRange = 0.6; // smooth distance falloff fraction
 const float kPower = 1.1;

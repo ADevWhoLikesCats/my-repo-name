@@ -33,9 +33,9 @@ layout(set = 0, binding = 5) uniform sampler2D hzbTex;         // nearest sample
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outSsgi;
 
 const float PI = 3.14159265359;
-const int kRays = 2;
-const int kMaxHzbSteps = 32;
-const float kMaxGiDist = 6.0;
+const int kRays = 1;
+const int kMaxHzbSteps = 16;
+const float kMaxGiDist = 5.0;
 
 uint rngState;
 float rnd() {

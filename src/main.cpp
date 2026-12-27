@@ -66,16 +66,132 @@ using namespace vkrt;
         }                                                                         \
     } while (false)
 
+enum class Quality : uint32_t {
+    Low = 0,     // basic hardware: lower res, no RT fallbacks
+    Medium = 1,  // balanced: modest res, limited RT fallbacks
+    High = 2     // original quality: full RT hybrid
+};
+
+struct QualitySettings {
+    uint32_t width = 854;
+    uint32_t height = 480;
+    uint32_t maxBounces = 1;
+    bool rtFallbacks = false;
+    bool preferMailbox = false;
+};
+
+inline QualitySettings qualitySettings(Quality q) {
+    switch (q) {
+        case Quality::Medium:
+            return {960, 540, 2, true, false};
+        case Quality::High:
+            return {1280, 720, 8, true, true};
+        case Quality::Low:
+        default:
+            return {854, 480, 1, false, false};
+    }
+}
+
 namespace {
 
-constexpr int kWidth = 1280;
-constexpr int kHeight = 720;
 constexpr int kMaxFramesInFlight = 1; // progressive accumulation is sequential
-constexpr uint32_t kMaxBounces = 8;
 constexpr uint32_t kMaxHzbMips = 16;
-constexpr float kCameraFovDeg = 40.0f;
-constexpr float kCameraNear = 0.05f;
-constexpr float kCameraFar = 100.0f;
+constexpr bool kGraphicsTest = true; // temporary graphics-test toggles (car materials/baseplate/ramps)
+constexpr float kCameraFovDeg = kGraphicsTest ? 62.0f : 40.0f;
+constexpr float kCameraNear = kGraphicsTest ? 0.2f : 0.05f;
+constexpr float kCameraFar = kGraphicsTest ? 2000.0f : 100.0f;
+
+// Shared ramp layout used by both the visual scene and Bullet colliders.
+// Local ramp climbs from z=+run/2 (y=0) toward z=-run/2 (y=rise).
+struct RampDesc {
+    glm::vec2 center; // x,z
+    float yaw = 0.0f; // rotation around +Y
+    float width = 1.8f;
+    float run = 1.6f;
+    float rise = 0.7f;
+};
+
+// Map layout derived from the fitted car bounds, so the baseplate, flat floor
+// lights, ramps, camera and key light all scale with the car size. Both the
+// visual scene and the Bullet colliders build it from the same car AABB.
+struct MapLayout {
+    float carW = 2.6f;      // car width
+    float carL = 5.5f;      // car length
+    float carH = 1.3f;      // car height
+    float halfWidth = 1.9f; // baseplate half width (x)
+    float frontZ = -2.9f;   // baseplate near edge (z, smaller)
+    float backZ = 7.4f;     // baseplate far edge (z, larger)
+    std::vector<RampDesc> ramps;
+};
+
+inline MapLayout graphicsTestMap(const glm::vec3& carMin, const glm::vec3& carMax) {
+    MapLayout m;
+    m.carW = std::max(carMax.x - carMin.x, 0.1f);
+    m.carL = std::max(carMax.z - carMin.z, 0.1f);
+    m.carH = std::max(carMax.y - carMin.y, 0.1f);
+
+    // Big open arena: a ~1 km x 1 km plate centred on the car's spawn point.
+    constexpr float kMapHalfExtent = 500.0f;
+    const float carCenterZ = 0.5f * (carMin.z + carMax.z);
+    m.halfWidth = kMapHalfExtent;
+    m.frontZ = carCenterZ - kMapHalfExtent;
+    m.backZ = carCenterZ + kMapHalfExtent;
+
+    const float rw = m.carW * 0.45f;    // standard ramp width
+    const float run = m.carL * 0.24f;   // standard ramp run
+    const float rise = m.carW * 0.21f;  // standard ramp rise
+    const float sw = m.carW * 0.24f;    // narrow side-ramp width
+    const float gap = m.carL * 0.06f;   // clearance between car and ramps
+
+    const float zFront = carMin.z - gap - run * 0.5f;  // ramps just ahead of car
+    const float xSide = m.carW * 0.78f;               // side ramps beside the spawn
+    const float xRearSide = m.carW * 1.05f;            // rear flanking ramps (off the driving line)
+    const float runRear = m.carW * 0.425f;             // rear side ramps (yaw 90deg)
+
+    // Local cluster around the car (kept clear of the spawn).
+    m.ramps = {
+        // Pair flanking the path ahead of the car.
+        {{-m.carW * 0.37f, zFront}, 0.0f, rw, run, rise},
+        {{ m.carW * 0.37f, zFront}, 0.0f, rw, run, rise},
+        // Small centre ramp near the front edge of the spawn area.
+        {{0.0f, carCenterZ - m.carL * 1.1f}, 0.0f, rw * 1.1f, run * 0.75f, rise * 0.75f},
+        // Diagonal corner jumps.
+        {{-m.carW * 0.9f, carCenterZ - m.carL * 0.9f}, -0.7853982f,
+         rw * 0.86f, run * 0.92f, rise * 0.9f},
+        {{ m.carW * 0.9f, carCenterZ - m.carL * 0.9f},  0.7853982f,
+         rw * 0.86f, run * 0.92f, rise * 0.9f},
+        // Narrow edge ramps along the sides (clear of the car body).
+        {{-xSide, carMin.z + m.carL * 0.282f}, 0.0f, sw, run, rise * 0.9f},
+        {{ xSide, carMin.z + m.carL * 0.282f}, 0.0f, sw, run, rise * 0.9f},
+        // Rear ramp and rear corner ramps.
+        {{0.0f, carMax.z + m.carL * 0.19f}, 3.1415927f, m.carW * 0.62f, run * 1.06f, rise},
+        {{-xRearSide, carMax.z + m.carL * 0.118f}, -1.5707963f,
+         runRear, runRear, rise * 0.9f},
+        {{ xRearSide, carMax.z + m.carL * 0.118f},  1.5707963f,
+         runRear, runRear, rise * 0.9f},
+    };
+
+    // Ramps scattered across the rest of the 1 km plate (larger jumps, varied
+    // headings) so there is something to drive at anywhere on the map.
+    const float step = std::max(m.carL * 16.0f, 60.0f);
+    const float keepOutX = m.carW * 2.5f;
+    const float keepOutZ = m.carL * 2.5f;
+    for (float x = -m.halfWidth + step * 0.5f; x < m.halfWidth; x += step) {
+        for (float z = m.frontZ + step * 0.5f; z < m.backZ; z += step) {
+            if (std::abs(x) < keepOutX && std::abs(z - carCenterZ) < keepOutZ) continue;
+            const float h = std::sin(x * 12.9898f + z * 78.233f) * 43758.5453f;
+            const float rnd = h - std::floor(h); // deterministic 0..1
+            m.ramps.push_back({{x, z}, rnd * 6.2831853f, rw * 1.6f, run * 1.8f,
+                               rise * 1.4f});
+        }
+    }
+    return m;
+}
+
+inline glm::vec2 rotateXZ(glm::vec2 v, float yaw) {
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    return glm::vec2(c * v.x + s * v.y, -s * v.x + c * v.y);
+}
 
 const std::vector<const char*> kValidationLayers = {"VK_LAYER_KHRONOS_validation"};
 const std::vector<const char*> kDeviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
@@ -233,16 +349,19 @@ SceneData buildScene(SceneKind kind, const std::string& modelPath) {
         // Closed room with the camera inside: x in [-2, 2], y in [0, 4],
         // z in [-3, 7.5]. Front wall sits behind the camera so mirror reflections
         // see the room instead of empty space.
-        addObject("cornell_room", [&]() {
-            constexpr float kRoomCenterZ = 2.25f;
-            constexpr float kRoomHalfZ = 5.25f;
-            addQuad({0.0f, 0.0f, kRoomCenterZ}, {2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -kRoomHalfZ}, matFloor);   // +Y
-            addQuad({0.0f, 4.0f, kRoomCenterZ}, {2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, kRoomHalfZ}, matCeil);     // -Y
-            addQuad({0.0f, 2.0f, -3.0f}, {2.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, matWhite);                // +Z
-            addQuad({-2.0f, 2.0f, kRoomCenterZ}, {0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, kRoomHalfZ}, matRed);    // +X
-            addQuad({2.0f, 2.0f, kRoomCenterZ}, {0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, -kRoomHalfZ}, matGreen);  // -X
-            addQuad({0.0f, 2.0f, 7.5f}, {2.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, matWhite);                 // +Z (behind camera)
-        });
+        // Graphics test: no Cornell box -- the car drives on an open baseplate.
+        if (!(kGraphicsTest && kind == SceneKind::CornellCar)) {
+            addObject("cornell_room", [&]() {
+                constexpr float kRoomCenterZ = 2.25f;
+                constexpr float kRoomHalfZ = 5.25f;
+                addQuad({0.0f, 0.0f, kRoomCenterZ}, {2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -kRoomHalfZ}, matFloor);   // +Y
+                addQuad({0.0f, 4.0f, kRoomCenterZ}, {2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, kRoomHalfZ}, matCeil);     // -Y
+                addQuad({0.0f, 2.0f, -3.0f}, {2.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, matWhite);                // +Z
+                addQuad({-2.0f, 2.0f, kRoomCenterZ}, {0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, kRoomHalfZ}, matRed);    // +X
+                addQuad({2.0f, 2.0f, kRoomCenterZ}, {0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, -kRoomHalfZ}, matGreen);  // -X
+                addQuad({0.0f, 2.0f, 7.5f}, {2.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, matWhite);                 // +Z (behind camera)
+            });
+        }
 
         if (kind == SceneKind::Cornell) {
             // Spheres: chrome mirror (left), glossy gold (back right), matte blue (front).
@@ -287,10 +406,39 @@ SceneData buildScene(SceneKind kind, const std::string& modelPath) {
             };
 
             const std::string carPath = std::string(ASSET_DIR) + "/car.glb";
-            const GltfLoadResult car = loadGltf(carPath);
+            GltfLoadResult car = loadGltf(carPath);
             std::cout << "glTF: " << car.primitives.size() << " triangles, "
                       << car.materials.size() << " materials, "
                       << car.atlasTiles.size() << " texture tiles from " << carPath << '\n';
+
+            // Graphics test: make car paint highly reflective and glass transparent-ish.
+            if (kGraphicsTest) {
+                for (size_t mi = 0; mi < car.materials.size(); ++mi) {
+                    Material& m = car.materials[mi];
+                    // Heuristic: glass/window materials are usually named accordingly.
+                    // We don't have material names in GltfLoadResult, so use properties:
+                    // low roughness / low alpha / translucent-looking materials become glass.
+                    const bool looksLikeGlass =
+                        (m.albedo.a > 0.0f && m.albedo.a < 0.95f) ||
+                        (m.params.y < 0.15f && m.params.x < 0.2f &&
+                         (m.albedo.r + m.albedo.g + m.albedo.b) > 2.2f);
+                    if (looksLikeGlass) {
+                        // Transparent glass: mark via params.w and make smooth.
+                        m.albedo = glm::vec4(0.78f, 0.88f, 0.95f, 0.0f);
+                        m.params.x = 0.0f;     // dielectric
+                        m.params.y = 0.03f;    // very smooth
+                        m.params.z = 1.0f;     // double-sided
+                        m.params.w = 1.0f;     // glass flag (graphics test)
+                        m.emission = glm::vec4(0.0f);
+                    } else {
+                        // Car body/other: very reflective, but not a perfect mirror
+                        // (avoids black SSR-only reflections in low mode).
+                        m.params.x = 0.95f;
+                        m.params.y = 0.08f;
+                        m.params.w = 0.0f;
+                    }
+                }
+            }
 
             // Fetch the car's farthest sides (exact AABB extremes over all vertices).
             Aabb carBox;
@@ -317,17 +465,129 @@ SceneData buildScene(SceneKind kind, const std::string& modelPath) {
             const glm::vec3 scaledMax = carBox.bmax * scale;
             const glm::vec3 offset(-0.5f * (scaledMin.x + scaledMax.x),
                                    -scaledMin.y + 0.005f,
-                                   0.8f - 0.5f * (scaledMin.z + scaledMax.z));
+                                   2.2f - 0.5f * (scaledMin.z + scaledMax.z));
+            const glm::vec3 carMin = scaledMin + offset;
+            const glm::vec3 carMax = scaledMax + offset;
             std::cout << "Car fit: scale=" << scale << " offset=(" << offset.x << ", "
                       << offset.y << ", " << offset.z << ") fitted min=("
-                      << (scaledMin + offset).x << ", " << (scaledMin + offset).y << ", "
-                      << (scaledMin + offset).z << ") max=(" << (scaledMax + offset).x
-                      << ", " << (scaledMax + offset).y << ", "
-                      << (scaledMax + offset).z << ")\n";
+                      << carMin.x << ", " << carMin.y << ", " << carMin.z
+                      << ") max=(" << carMax.x << ", " << carMax.y << ", "
+                      << carMax.z << ")\n";
+
+            // Everything else in the arena scales with the car's fitted size.
+            const MapLayout map = graphicsTestMap(carMin, carMax);
+            std::cout << "Map: car=" << map.carW << "x" << map.carL << " plate halfW="
+                      << map.halfWidth << " z=[" << map.frontZ << ", " << map.backZ
+                      << "] ramps=" << map.ramps.size() << "\n";
 
             appendGltf(car, glm::vec3(scale), offset);
-            scene.camPos = glm::vec3(0.0f, 1.60f, 5.60f);
-            scene.camTarget = glm::vec3(0.0f, 0.75f, 0.0f);
+
+            if (kGraphicsTest) {
+                auto emitTri = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, uint32_t mat) {
+                    GpuPrimitive p{};
+                    p.p0 = glm::vec4(a, 0.0f);
+                    p.p1 = glm::vec4(b, 0.0f);
+                    p.p2 = glm::vec4(c, 0.0f);
+                    p.normal = glm::vec4(glm::normalize(glm::cross(b - a, c - a)), 0.0f);
+                    p.meta = glm::uvec4(0u, mat, 0u, 0u);
+                    prims.push_back(p);
+                };
+                auto emitQuad = [&](glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d,
+                                    uint32_t mat) {
+                    emitTri(a, b, c, mat);
+                    emitTri(a, c, d, mat);
+                };
+
+                // Grey metallic baseplate flush with the floor, with flat light panels
+                // embedded in it. Both sit just above y=0 to avoid z-fighting.
+                const uint32_t matPlate =
+                    addMaterial({0.24f, 0.25f, 0.27f}, {0, 0, 0}, 0.05f, 0.65f);
+                const uint32_t matStrip =
+                    addMaterial({0.0f, 0.0f, 0.0f}, {2.6f, 3.0f, 3.4f}, 0.0f, 1.0f);
+                const float hw = map.halfWidth;
+                const float z0 = map.frontZ;
+                const float z1 = map.backZ;
+                addObject("baseplate", [&]() {
+                    constexpr float y = 0.003f;
+                    emitQuad({-hw, y, z1}, {hw, y, z1}, {hw, y, z0}, {-hw, y, z0}, matPlate);
+                });
+
+                // Flat glowing floor light grid across the whole plate.
+                addObject("floor_lights", [&]() {
+                    const float y = 0.02f; // clear of the plate at depth (1 km map)
+                    const float carCenterZ = (z0 + z1) * 0.5f;
+                    // Longitudinal rails.
+                    const float railHalfW = map.carW * 0.09f;
+                    const float railStep = map.carW * 8.0f;
+                    const float railZ0 = z0 + map.carL * 0.5f;
+                    const float railZ1 = z1 - map.carL * 0.5f;
+                    for (float x = -hw + railHalfW; x <= hw - railHalfW; x += railStep) {
+                        if (std::abs(x) < map.carW * 0.6f) continue; // keep spawn clear
+                        emitQuad({x - railHalfW, y, railZ1}, {x + railHalfW, y, railZ1},
+                                 {x + railHalfW, y, railZ0}, {x - railHalfW, y, railZ0},
+                                 matStrip);
+                    }
+                    // Crossbars.
+                    const float barHalfW = map.carW * 0.05f;
+                    const float barStep = map.carL * 3.0f;
+                    const float barHalfX = hw - map.carW * 0.4f;
+                    for (float z = z0 + barStep * 0.5f; z < z1; z += barStep) {
+                        if (std::abs(z - carCenterZ) < map.carL * 0.7f) continue;
+                        emitQuad({-barHalfX, y, z + barHalfW}, {barHalfX, y, z + barHalfW},
+                                 {barHalfX, y, z - barHalfW}, {-barHalfX, y, z - barHalfW},
+                                 matStrip);
+                    }
+                });
+
+                // Key light scaled to the 1 km plate: high and wide enough to light
+                // the whole map with roughly the same brightness as before.
+                const float lightDist = (z1 - z0) * 0.15f;
+                const float lightSize = lightDist * 0.22f;
+                lightCenter = glm::vec3(0.0f, lightDist, (z0 + z1) * 0.5f);
+                lightHalfU = glm::vec3(lightSize, 0.0f, 0.0f);
+                lightHalfV = glm::vec3(0.0f, 0.0f, lightSize);
+
+                // Visual ramps matching the Bullet colliders from graphicsTestMap().
+                const uint32_t matRamp = addMaterial({0.15f, 0.16f, 0.18f}, {0, 0, 0}, 0.2f, 0.55f);
+                const auto& ramps = map.ramps;
+                for (size_t ri = 0; ri < ramps.size(); ++ri) {
+                    const RampDesc& r = ramps[ri];
+                    addObject("ramp_" + std::to_string(ri), [&]() {
+                        const float hw = r.width * 0.5f;
+                        const float hl = r.run * 0.5f;
+                        auto world = [&](float lx, float ly, float lz) {
+                            const glm::vec2 xz = rotateXZ(glm::vec2(lx, lz), r.yaw);
+                            return glm::vec3(r.center.x + xz.x, ly, r.center.y + xz.y);
+                        };
+                        // Foot at lz=+hl (y=0), top at lz=-hl (y=rise).
+                        const glm::vec3 a = world(-hw, 0.0f, hl);
+                        const glm::vec3 b = world( hw, 0.0f, hl);
+                        const glm::vec3 c = world( hw, r.rise, -hl);
+                        const glm::vec3 d = world(-hw, r.rise, -hl);
+                        const glm::vec3 e = world(-hw, 0.0f, -hl);
+                        const glm::vec3 f = world( hw, 0.0f, -hl);
+                        // Sloped top.
+                        emitQuad(a, b, c, d, matRamp);
+                        // Bottom (y=0).
+                        emitQuad(a, e, f, b, matRamp);
+                        // Triangular side faces and vertical high-end wall.
+                        emitTri(a, e, d, matRamp);
+                        emitTri(b, c, f, matRamp);
+                        emitQuad(e, d, c, f, matRamp);
+                    });
+                }
+            }
+
+            if (kGraphicsTest) {
+                // Camera framing scales with the car (the plate itself is 1 km).
+                scene.camPos = glm::vec3(map.carW * 1.2f, map.carL * 0.78f,
+                                         carMax.z + map.carL * 0.705f);
+                scene.camTarget = glm::vec3(0.0f, map.carH * 0.19f,
+                                            carMin.z + map.carL * 0.445f);
+            } else {
+                scene.camPos = glm::vec3(0.0f, 1.60f, 5.60f);
+                scene.camTarget = glm::vec3(0.0f, 0.75f, 0.0f);
+            }
         }
     } else {
         // glTF mode: replace the Cornell room with the loaded model and place
@@ -473,58 +733,129 @@ public:
             m_broadphase = new btDbvtBroadphase();
             m_solver = new btSequentialImpulseConstraintSolver();
             m_world = new btDiscreteDynamicsWorld(m_dispatcher, m_broadphase, m_solver, m_config);
+            // Penetration recovery must not feed into real velocity, otherwise
+            // deep contacts (car nose in a ramp) turn into catapult launches.
+            m_world->getSolverInfo().m_splitImpulse = true;
+            m_world->getSolverInfo().m_splitImpulsePenetrationThreshold = -0.03f;
+            m_world->getSolverInfo().m_numIterations = 12;
 
-            // Room interior: floor, ceiling and four walls (inner faces at the
-            // rendered room bounds x [-2,2], y [0,4], z [-3,7.5]).
-            addStaticBox(btVector3(0.0f, -0.05f, 2.25f), btVector3(2.0f, 0.05f, 5.25f), 0.2f);
-            addStaticBox(btVector3(0.0f, 4.05f, 2.25f), btVector3(2.0f, 0.05f, 5.25f), 0.8f);
-            addStaticBox(btVector3(-2.05f, 2.0f, 2.25f), btVector3(0.05f, 4.0f, 5.25f), 0.8f);
-            addStaticBox(btVector3(2.05f, 2.0f, 2.25f), btVector3(0.05f, 4.0f, 5.25f), 0.8f);
-            addStaticBox(btVector3(0.0f, 2.0f, -3.05f), btVector3(2.0f, 4.0f, 0.05f), 0.8f);
-            addStaticBox(btVector3(0.0f, 2.0f, 7.55f), btVector3(2.0f, 4.0f, 0.05f), 0.8f);
+            // Map scaled to the car: the floor under the baseplate and the ramp
+            // colliders come from the same fitted car bounds as the visuals.
+            Aabb carBox;
+            for (uint32_t id : carObjectIds) {
+                const ObjectRange& obj = objects[id];
+                for (uint32_t i = 0; i < obj.primCount; ++i) {
+                    const Aabb b = primitiveAabb(localPrims[obj.firstPrim + i]);
+                    carBox.grow(b.bmin);
+                    carBox.grow(b.bmax);
+                }
+            }
+            const MapLayout map = graphicsTestMap(carBox.bmin, carBox.bmax);
+            const float plateCenterZ = (map.frontZ + map.backZ) * 0.5f;
+            addStaticBox(btVector3(0.0f, -0.15f, plateCenterZ),
+                         btVector3(map.halfWidth + 0.06f, 0.15f,
+                                   (map.backZ - map.frontZ) * 0.5f + 0.06f),
+                         0.9f);
+            if (!kGraphicsTest) {
+                // Room interior: ceiling and four walls (inner faces at the
+                // rendered room bounds x [-2,2], y [0,4], z [-3,7,5]).
+                addStaticBox(btVector3(0.0f, 4.05f, 2.25f), btVector3(2.0f, 0.05f, 5.25f), 0.8f);
+                addStaticBox(btVector3(-2.05f, 2.0f, 2.25f), btVector3(0.05f, 4.0f, 5.25f), 0.8f);
+                addStaticBox(btVector3(2.05f, 2.0f, 2.25f), btVector3(0.05f, 4.0f, 5.25f), 0.8f);
+                addStaticBox(btVector3(0.0f, 2.0f, -3.05f), btVector3(2.0f, 4.0f, 0.05f), 0.8f);
+                addStaticBox(btVector3(0.0f, 2.0f, 7.55f), btVector3(2.0f, 4.0f, 0.05f), 0.8f);
+            }
 
-            // Compound of one convex hull per car object (body, glass, wheels).
+            if (kGraphicsTest) {
+                // Static ramp colliders matching the graphicsTestMap() visuals.
+                for (const RampDesc& r : map.ramps) {
+                    const float slopeLen = std::sqrt(r.run * r.run + r.rise * r.rise);
+                    const float angle = std::atan2(r.rise, r.run);
+                    const float halfThick = 0.12f; // thick enough not to tunnel at speed
+                    // Slab top face lies on the slope; offset center along -normal.
+                    const float ny = r.run / slopeLen;
+                    const float nz = r.rise / slopeLen;
+                    auto* shape = new btBoxShape(
+                        btVector3(r.width * 0.5f, halfThick, slopeLen * 0.5f));
+                    const glm::vec2 off = rotateXZ(glm::vec2(0.0f, -nz * halfThick), r.yaw);
+                    btTransform xf;
+                    xf.setIdentity();
+                    xf.setOrigin(btVector3(r.center.x + off.x,
+                                           r.rise * 0.5f - ny * halfThick,
+                                           r.center.y + off.y));
+                    const btQuaternion qSlope(btVector3(1.0f, 0.0f, 0.0f), angle);
+                    const btQuaternion qYaw(btVector3(0.0f, 1.0f, 0.0f), r.yaw);
+                    xf.setRotation(qYaw * qSlope);
+                    auto* motion = new btDefaultMotionState(xf);
+                    btRigidBody::btRigidBodyConstructionInfo info(0, motion, shape,
+                                                                  btVector3(0, 0, 0));
+                    auto* body = new btRigidBody(info);
+                    body->setFriction(0.95f);
+                    body->setRestitution(0.02f);
+                    m_world->addRigidBody(body);
+                    m_statics.push_back({body, motion, shape});
+                }
+            }
+
+            // One box per car object (body, glass, wheels), positioned relative
+            // to the car's centre of mass so the body origin (and Bullet's CoM)
+            // sits inside the car instead of at the world origin -- otherwise the
+            // car pivots around a point on the ground and tumbles.
+            //
+            // Boxes rather than a convex hull of the render mesh: the hull had
+            // ~20k points, which is slow and occasionally produced a bad
+            // penetration solve that launched the car into the air.
+            const btVector3 com(
+                0.5f * (carBox.bmin.x + carBox.bmax.x),
+                carBox.bmin.y + map.carH * 0.35f,
+                0.5f * (carBox.bmin.z + carBox.bmax.z));
+            m_wheelbase = std::max(map.carL * 0.5f, 0.5f);
+
             m_carShape = new btCompoundShape();
             for (uint32_t id : carObjectIds) {
                 const ObjectRange& obj = objects[id];
-                std::vector<btVector3> points;
+                Aabb box;
                 for (uint32_t i = 0; i < obj.primCount; ++i) {
-                    const GpuPrimitive& p = localPrims[obj.firstPrim + i];
-                    if (p.meta.x == 1u) {
-                        const btVector3 c(p.p0.x, p.p0.y, p.p0.z);
-                        const btScalar r = p.p0.w;
-                        points.push_back(c + btVector3(r, 0, 0));
-                        points.push_back(c - btVector3(r, 0, 0));
-                        points.push_back(c + btVector3(0, r, 0));
-                        points.push_back(c - btVector3(0, r, 0));
-                        points.push_back(c + btVector3(0, 0, r));
-                        points.push_back(c - btVector3(0, 0, r));
-                    } else {
-                        points.push_back(btVector3(p.p0.x, p.p0.y, p.p0.z));
-                        points.push_back(btVector3(p.p1.x, p.p1.y, p.p1.z));
-                        points.push_back(btVector3(p.p2.x, p.p2.y, p.p2.z));
-                    }
+                    box.grow(primitiveAabb(localPrims[obj.firstPrim + i]));
                 }
-                if (points.size() < 4) continue;
-                btConvexHullShape* hull = new btConvexHullShape();
-                for (const btVector3& p : points) hull->addPoint(p, false);
-                m_carShape->addChildShape(btTransform(btQuaternion::getIdentity(), btVector3(0, 0, 0)),
-                                          hull);
+                if (box.bmin.x > box.bmax.x) continue; // empty object
+                const btVector3 center(
+                    0.5f * (box.bmin.x + box.bmax.x) - com.x(),
+                    0.5f * (box.bmin.y + box.bmax.y) - com.y(),
+                    0.5f * (box.bmin.z + box.bmax.z) - com.z());
+                const btVector3 half(
+                    0.5f * (box.bmax.x - box.bmin.x),
+                    0.5f * (box.bmax.y - box.bmin.y),
+                    0.5f * (box.bmax.z - box.bmin.z));
+                auto* shape = new btBoxShape(half);
+                shape->setMargin(0.01f); // default 0.04 would float the car visibly
+                m_carShape->addChildShape(btTransform(btQuaternion::getIdentity(), center),
+                                          shape);
             }
 
             constexpr float kMass = 1200.0f;
             btVector3 inertia(0, 0, 0);
             m_carShape->calculateLocalInertia(kMass, inertia);
-            m_motion = new btDefaultMotionState(
-                btTransform(btQuaternion::getIdentity(), btVector3(0, 0, 0)));
+            m_initialTransform = btTransform(btQuaternion::getIdentity(), com);
+            m_motion = new btDefaultMotionState(m_initialTransform);
             btRigidBody::btRigidBodyConstructionInfo info(kMass, m_motion, m_carShape, inertia);
             m_body = new btRigidBody(info);
-            m_body->setFriction(0.8f);
-            m_body->setRestitution(0.15f);
-            m_body->setDamping(0.02f, 0.05f);
+            m_body->setFriction(0.9f);
+            m_body->setRestitution(0.05f);
+            m_body->setDamping(0.05f, 0.1f);
             m_world->addRigidBody(m_body);
 
-            m_lastTransform.setIdentity();
+            m_lastTransform = m_initialTransform;
+            m_steerAngle = 0.0f;
+            m_speed = 0.0f;
+            {
+                btVector3 mn, mx;
+                m_body->getAabb(mn, mx);
+                std::cout << "Bullet objects=" << m_world->getNumCollisionObjects()
+                          << " car aabb min=(" << mn.x() << ", " << mn.y() << ", "
+                          << mn.z() << ") max=(" << mx.x() << ", " << mx.y() << ", "
+                          << mx.z() << ")\n";
+            }
             m_initialized = true;
             return true;
         } catch (const std::exception& e) {
@@ -534,22 +865,149 @@ public:
         }
     }
 
-    void step(float dt, float throttle) {
+    void step(float dt, float throttle, float steer) {
         if (!m_initialized) return;
-        m_body->activate();
-        btVector3 force(0, 0, 0);
-        if (throttle != 0.0f) {
-            const btVector3 forward =
-                btMatrix3x3(m_body->getWorldTransform().getRotation()) * btVector3(0, 0, 1);
-            force = forward * (throttle * kMass * 5.0f);
+        m_body->activate(true);
+
+        const btTransform xf = m_body->getWorldTransform();
+        const btMatrix3x3 basis = xf.getBasis();
+        const btVector3 carForward = basis * btVector3(0, 0, 1);
+        const btVector3 up = basis * btVector3(0, 1, 0);
+        const btVector3 worldUp(0.0f, 1.0f, 0.0f);
+
+        // Split the velocity in WORLD space, not in the car's frame:
+        //   - world-vertical: gravity, jumps, landing impulses (never touched),
+        //   - horizontal: engine thrust + sideways slip.
+        // Thrust points along the car's heading projected onto the ground, so a
+        // car that is pitched, rolled or mid-barrel-roll is never pushed along
+        // its own roof/floor axis (that used to catapult it or smack it down).
+        btVector3 vel = m_body->getLinearVelocity();
+        const float cosTilt = std::clamp(up.dot(worldUp), -1.0f, 1.0f);
+        // Engine thrust fades out as the car tips. A corner hit that lifts the
+        // rear pitches the car up; continuing to drive at that moment feeds the
+        // contact and the solver converts it into a launch. Upright driving is
+        // untouched (cosTilt ~= 1 on the flat and on ramps).
+        const float traction = std::clamp(cosTilt, 0.0f, 1.0f);
+        // Hard guard on upward launch velocity: normal ramp jumps reach ~5 m/s,
+        // so this only clips solver spikes.
+        const float verticalSpeed = std::min(vel.dot(worldUp), 8.0f);
+        btVector3 horiz = vel - worldUp * vel.dot(worldUp);
+
+        btVector3 fwd = carForward - worldUp * carForward.dot(worldUp);
+        const float fwdLen = fwd.length();
+        if (fwdLen > 1e-3f) {
+            fwd /= fwdLen;
+        } else {
+            // Nose pointing straight up/down: keep the current horizontal course.
+            const float horizLen = horiz.length();
+            fwd = horizLen > 1e-3f ? horiz / horizLen : btVector3(0.0f, 0.0f, 1.0f);
         }
-        m_body->applyCentralForce(force);
-        m_world->stepSimulation(dt, 4, dt);
+
+        float hSpeed = horiz.dot(fwd);
+        btVector3 lateral = horiz - fwd * hSpeed;
+
+        // Engine speed state: integrated from throttle (not from the measured
+        // velocity) so contact impulses that zero the velocity -- e.g. wedged
+        // against a ramp foot -- cannot stall the engine.
+        const float accel = 10.0f;
+        const float maxForward = 14.0f;
+        const float maxReverse = 6.0f;
+        m_speed += throttle * accel * dt;
+        if (std::abs(throttle) < 0.01f) {
+            // gentle rolling resistance
+            const float drag = std::min(std::abs(m_speed), 2.0f * dt);
+            m_speed += (m_speed > 0.0f ? -drag : drag);
+        }
+        if (hSpeed < m_speed - 1.0f) {
+            // Blocked (wall, hill): the engine bogs down instead of revving at
+            // full speed against it forever.
+            m_speed -= (m_speed - hSpeed) * 2.0f * dt;
+        }
+        m_speed = std::clamp(m_speed, -maxReverse, maxForward);
+
+        // Tire grip: damp sideways slip only. It is world-horizontal, so it
+        // never fights gravity while the car is tumbling.
+        lateral *= std::max(0.0f, 1.0f - 4.5f * dt);
+
+        // Impose the engine speed along the ground heading. m_speed itself only
+        // changes smoothly (<= accel), so velocity is added/subtracted rather
+        // than snapped, and imposing it directly keeps the car pushing into
+        // contacts (ramp feet, walls) instead of stalling against them.
+        m_body->setLinearVelocity(fwd * (m_speed * traction) + lateral +
+                                  worldUp * verticalSpeed);
+
+        // Bicycle-model steering: the steer input picks a road-wheel angle, and
+        // the yaw rate follows from speed / wheelbase (so reversing flips the
+        // turn and the car cannot pivot while stationary).
+        const float speedAbs = std::abs(m_speed);
+        const float maxSteer = 0.60f / (1.0f + speedAbs * 0.05f); // rad, tightens with speed
+        m_steerAngle += (steer * maxSteer - m_steerAngle) * std::min(1.0f, dt * 12.0f);
+        const float yawRate = -m_speed * std::tan(m_steerAngle) / m_wheelbase;
+
+        btVector3 angVel = m_body->getAngularVelocity();
+        angVel.setY(angVel.getY() + (yawRate - angVel.getY()) * std::min(1.0f, dt * 8.0f));
+        // Mild roll/pitch damping: keeps the car stable but still lets it pitch
+        // onto ramps and land nose- or tail-first after a jump.
+        angVel.setX(angVel.getX() * std::max(0.0f, 1.0f - 1.5f * dt));
+        angVel.setZ(angVel.getZ() * std::max(0.0f, 1.0f - 1.5f * dt));
+
+        // Crash recovery: past ~50 deg of tilt (on its side or roof) apply a
+        // righting torque so the car always lands back on its wheels. Only the
+        // roll/pitch axis component is touched, so steering is unaffected.
+        //
+        // It only runs when the car is airborne, or when it has almost stopped:
+        // firing it while the car is in contact at speed feeds rotation into the
+        // solver, which the ramp converts into a launch.
+        const bool nearlyStopped = vel.length2() < 2.25f; // < 1.5 m/s
+        if (cosTilt < 0.64f && (!hasContact() || nearlyStopped)) {
+            btVector3 axis = up.cross(worldUp);
+            float axisLen = axis.length();
+            if (axisLen < 1e-4f) {
+                axis = btVector3(1.0f, 0.0f, 0.0f);
+                axisLen = 1.0f;
+            }
+            axis /= axisLen;
+            const float tilt = std::acos(cosTilt);
+            const btVector3 desired = axis * std::min(tilt * 2.5f, 5.0f);
+            angVel += (desired - axis * angVel.dot(axis)) * std::min(1.0f, dt * 5.0f);
+        }
+        m_body->setAngularVelocity(angVel);
+
+        m_world->stepSimulation(dt, 8, 1.0f / 120.0f);
         m_motion->getWorldTransform(m_lastTransform);
     }
 
     const btTransform& transform() const { return m_lastTransform; }
+
+    // Delta from the spawn pose: applied to the (already world-placed) visual
+    // car primitives, so it is identity until the car actually moves.
+    btTransform renderTransform() const { return m_lastTransform * m_initialTransform.inverse(); }
+
     bool initialized() const { return m_initialized; }
+    btVector3 velocity() const {
+        return m_body ? m_body->getLinearVelocity() : btVector3(0.0f, 0.0f, 0.0f);
+    }
+    btVector3 up() const {
+        return m_body ? m_body->getWorldTransform().getBasis() * btVector3(0.0f, 1.0f, 0.0f)
+                      : btVector3(0.0f, 1.0f, 0.0f);
+    }
+    void bodyAabb(btVector3& mn, btVector3& mx) const {
+        if (m_body) m_body->getAabb(mn, mx);
+    }
+
+    // True when the car is touching something (from the last simulated step).
+    bool hasContact() const {
+        if (!m_world || !m_body) return false;
+        btDispatcher* dispatcher = m_world->getDispatcher();
+        for (int i = 0; i < dispatcher->getNumManifolds(); ++i) {
+            const btPersistentManifold* m = dispatcher->getManifoldByIndexInternal(i);
+            if (m->getBody0() != m_body && m->getBody1() != m_body) continue;
+            for (int p = 0; p < m->getNumContacts(); ++p) {
+                if (m->getContactPoint(p).getDistance() < 0.02f) return true;
+            }
+        }
+        return false;
+    }
 
 private:
     static constexpr float kMass = 1200.0f;
@@ -602,7 +1060,11 @@ private:
     btDefaultMotionState* m_motion = nullptr;
     btCompoundShape* m_carShape = nullptr;
     std::vector<StaticBody> m_statics;
+    btTransform m_initialTransform; // spawn pose (body origin = car CoM)
     btTransform m_lastTransform;
+    float m_wheelbase = 2.0f;
+    float m_steerAngle = 0.0f;
+    float m_speed = 0.0f; // engine speed state (m/s along the car's forward)
     bool m_initialized = false;
 };
 
@@ -668,8 +1130,9 @@ uint32_t calcMipCount(uint32_t w, uint32_t h) {
 std::vector<GbufferVertex> buildGbufferVertices(const std::vector<GpuPrimitive>& prims) {
     std::vector<GbufferVertex> verts;
     verts.reserve(prims.size() * 3);
-    constexpr int kStacks = 48;
-    constexpr int kSlices = 64;
+    // Lower tessellation keeps the G-buffer vertex count modest on basic hardware.
+    constexpr int kStacks = 24;
+    constexpr int kSlices = 32;
     constexpr float kPi = 3.14159265359f;
     // Circumscribe the tessellated sphere slightly beyond the analytical radius
     // so G-buffer positions never sit inside the sphere during off-screen LBVH rays.
@@ -739,9 +1202,11 @@ public:
     VulkanRayTracer& operator=(const VulkanRayTracer&) = delete;
 
     void run(int captureFrames, const std::string& capturePath, SceneKind kind,
-             const std::string& modelPath) {
+             const std::string& modelPath, Quality quality) {
         sceneKind_ = kind;
         modelPath_ = modelPath;
+        quality_ = quality;
+        settings_ = qualitySettings(quality);
         captureMode_ = captureFrames > 0;
         initWindow();
         initVulkan();
@@ -759,6 +1224,8 @@ public:
 
 private:
     SceneKind sceneKind_ = SceneKind::CornellCar;
+    Quality quality_ = Quality::Low;
+    QualitySettings settings_{};
     std::string modelPath_;
     SceneData scene_;
 
@@ -771,10 +1238,22 @@ private:
     std::vector<uint32_t> carObjectIds_;
     float throttle_ = 0.0f;
     float throttleTarget_ = 0.0f;
+    float steer_ = 0.0f;
+    float steerTarget_ = 0.0f;
     double lastFrameTime_ = 0.0;
     double physicsAccumulator_ = 0.0;
     glm::vec3 camPos_{0.0f, 2.0f, 6.8f};
     glm::vec3 camTarget_{0.0f, 1.7f, -1.0f};
+    // Orbit camera: the pivot follows the car's X/Z, right-drag rotates around
+    // it, the scroll wheel zooms in and out.
+    float orbitYaw_ = 0.0f;     // azimuth around the pivot (rad)
+    float orbitPitch_ = 0.45f;  // elevation above the pivot (rad)
+    float orbitDist_ = 9.0f;    // distance from the pivot
+    glm::vec3 orbitPivot_{0.0f, 1.0f, 0.0f}; // static pivot when physics is off
+    float orbitPivotHeight_ = 1.0f;          // look-at height (car contributes X/Z only)
+    bool orbitDragging_ = false;
+    double orbitLastX_ = 0.0;
+    double orbitLastY_ = 0.0;
 
     GLFWwindow* window_ = nullptr;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -954,15 +1433,24 @@ private:
     void initWindow() {
         glfwInit();
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        window_ = glfwCreateWindow(kWidth, kHeight, "Vulkan LBVH Raytraced Box", nullptr, nullptr);
+        window_ = glfwCreateWindow(static_cast<int>(settings_.width),
+                                  static_cast<int>(settings_.height),
+                                  "Vulkan LBVH Raytraced Box", nullptr, nullptr);
         if (!window_) throw std::runtime_error("Failed to create GLFW window");
         glfwSetWindowUserPointer(window_, this);
         glfwSetFramebufferSizeCallback(window_, framebufferResizeCallback);
+        glfwSetScrollCallback(window_, scrollCallback);
     }
 
     static void framebufferResizeCallback(GLFWwindow* window, int, int) {
         auto* app = static_cast<VulkanRayTracer*>(glfwGetWindowUserPointer(window));
         app->framebufferResized_ = true;
+    }
+
+    static void scrollCallback(GLFWwindow* window, double, double yoffset) {
+        auto* app = static_cast<VulkanRayTracer*>(glfwGetWindowUserPointer(window));
+        app->orbitDist_ = std::clamp(app->orbitDist_ * std::pow(0.9f, static_cast<float>(yoffset)),
+                                     1.5f, 400.0f);
     }
 
     static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
@@ -1174,10 +1662,15 @@ private:
     }
 
     VkPresentModeKHR chooseSwapPresentMode(const std::vector<VkPresentModeKHR>& modes) const {
-        for (VkPresentModeKHR mode : modes) {
-            if (mode == VK_PRESENT_MODE_MAILBOX_KHR) return mode;
+        if (settings_.preferMailbox) {
+            for (VkPresentModeKHR mode : modes) {
+                if (mode == VK_PRESENT_MODE_MAILBOX_KHR) return mode;
+            }
         }
-        return VK_PRESENT_MODE_FIFO_KHR;
+        for (VkPresentModeKHR mode : modes) {
+            if (mode == VK_PRESENT_MODE_FIFO_KHR) return mode;
+        }
+        return modes.empty() ? VK_PRESENT_MODE_FIFO_KHR : modes[0];
     }
 
     VkExtent2D chooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities) const {
@@ -1979,6 +2472,7 @@ private:
         }
         camPos_ = scene_.camPos;
         camTarget_ = scene_.camTarget;
+        initOrbitFromCamera();
         std::cout << "LBVH: " << scene_.primitives.size() << " primitives, "
                   << scene_.nodes.size() << " nodes, "
                   << scene_.objects.size() << " objects\n";
@@ -2697,6 +3191,59 @@ private:
         }
     }
 
+    // Derive the orbit parameters from the scene's authored camera so the first
+    // frame (and capture mode) matches the original framing exactly.
+    void initOrbitFromCamera() {
+        orbitPivot_ = camTarget_;
+        orbitPivotHeight_ = camTarget_.y;
+        const glm::vec3 off = camPos_ - camTarget_;
+        orbitDist_ = std::max(glm::length(off), 0.5f);
+        orbitPitch_ = std::asin(std::clamp(off.y / orbitDist_, -1.0f, 1.0f));
+        orbitYaw_ = std::atan2(off.x, off.z);
+    }
+
+    // Per-frame camera: the pivot tracks the car's X/Z (height stays fixed),
+    // right-drag orbits around it, the wheel zooms.
+    void updateCamera() {
+        glm::vec3 pivot = orbitPivot_;
+        if (physicsEnabled_ && physics_.initialized()) {
+            const btTransform& t = physics_.transform();
+            pivot.x = t.getOrigin().x();
+            pivot.z = t.getOrigin().z();
+        }
+        pivot.y = orbitPivotHeight_;
+
+        if (glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
+            double x = 0.0, y = 0.0;
+            glfwGetCursorPos(window_, &x, &y);
+            if (!orbitDragging_) {
+                orbitDragging_ = true;
+                orbitLastX_ = x;
+                orbitLastY_ = y;
+            } else {
+                const float dx = static_cast<float>(x - orbitLastX_);
+                const float dy = static_cast<float>(y - orbitLastY_);
+                orbitLastX_ = x;
+                orbitLastY_ = y;
+                orbitYaw_ -= dx * 0.005f;
+                orbitPitch_ = std::clamp(orbitPitch_ + dy * 0.005f, -0.15f, 1.45f);
+            }
+        } else {
+            orbitDragging_ = false;
+        }
+
+        const float cp = std::cos(orbitPitch_);
+        const float sp = std::sin(orbitPitch_);
+        const glm::vec3 pos =
+            pivot + orbitDist_ * glm::vec3(cp * std::sin(orbitYaw_), sp,
+                                           cp * std::cos(orbitYaw_));
+        if (pos != camPos_ || pivot != camTarget_) {
+            camPos_ = pos;
+            camTarget_ = pivot;
+            sampleIndex_ = 0; // restart progressive accumulation on camera move
+        }
+    }
+
     void updateFrameUbo() {
         const uint32_t w = swapChainExtent_.width;
         const uint32_t h = swapChainExtent_.height;
@@ -2717,7 +3264,7 @@ private:
         ubo.camRight = glm::vec4(right, aspect);
         ubo.camUp = glm::vec4(up, kCameraNear);
         ubo.camForward = glm::vec4(forward, kCameraFar);
-        ubo.params = glm::uvec4(w, h, sampleIndex_, kMaxBounces);
+        ubo.params = glm::uvec4(w, h, sampleIndex_, settings_.maxBounces);
         ubo.hzbParams = glm::uvec4(w, h, hzbMipCount_, frameIndex_);
 
         void* mapped = nullptr;
@@ -2977,12 +3524,13 @@ private:
                 const glm::vec3 up = glm::cross(right, forward);
                 pc.camPos = glm::vec4(camPos_, std::tan(glm::radians(kCameraFovDeg) * 0.5f));
                 pc.camRight = glm::vec4(right, static_cast<float>(w) / static_cast<float>(h));
-                pc.camUp = glm::vec4(up, 0.0f);
+                // camUp.w carries quality flags (bit 0 = enable expensive RT fallbacks).
+                pc.camUp = glm::vec4(up, settings_.rtFallbacks ? 1.0f : 0.0f);
                 pc.camForward = glm::vec4(forward, 0.0f);
                 pc.sampleIndex = sampleIndex_;
                 pc.width = w;
                 pc.height = h;
-                pc.maxBounces = kMaxBounces;
+                pc.maxBounces = settings_.maxBounces;
                 vkCmdPushConstants(c, computePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT,
                                    0, sizeof(pc), &pc);
                 vkCmdDispatch(c, groupCountX, groupCountY, 1);
@@ -3205,11 +3753,15 @@ private:
             frameTime = std::min(frameTime, 0.25);
 
             if (physicsEnabled_) {
-                // Only throttle: W/Up adds forward throttle, S/Down subtracts.
+                // Driving controls: W/S throttle, A/D steering (smooth inputs).
+                // The PHYSICS_TEST_* env vars override individual axes for testing.
                 throttleTarget_ = 0.0f;
-                if (const char* test = std::getenv("PHYSICS_TEST_THROTTLE")) {
-                    throttleTarget_ = std::stof(test);
-                } else {
+                steerTarget_ = 0.0f;
+                const char* testThrottle = std::getenv("PHYSICS_TEST_THROTTLE");
+                const char* testSteer = std::getenv("PHYSICS_TEST_STEER");
+                if (testThrottle) throttleTarget_ = std::stof(testThrottle);
+                if (testSteer) steerTarget_ = std::stof(testSteer);
+                if (!testThrottle) {
                     if (glfwGetKey(window_, GLFW_KEY_W) == GLFW_PRESS ||
                         glfwGetKey(window_, GLFW_KEY_UP) == GLFW_PRESS) {
                         throttleTarget_ += 1.0f;
@@ -3219,33 +3771,60 @@ private:
                         throttleTarget_ -= 1.0f;
                     }
                 }
+                if (!testSteer) {
+                    if (glfwGetKey(window_, GLFW_KEY_A) == GLFW_PRESS ||
+                        glfwGetKey(window_, GLFW_KEY_LEFT) == GLFW_PRESS) {
+                        steerTarget_ -= 1.0f;
+                    }
+                    if (glfwGetKey(window_, GLFW_KEY_D) == GLFW_PRESS ||
+                        glfwGetKey(window_, GLFW_KEY_RIGHT) == GLFW_PRESS) {
+                        steerTarget_ += 1.0f;
+                    }
+                }
                 throttleTarget_ = glm::clamp(throttleTarget_, -1.0f, 1.0f);
+                steerTarget_ = glm::clamp(steerTarget_, -1.0f, 1.0f);
 
-                // Smooth throttle so acceleration is continuous.
-                const float smoothing =
-                    1.0f - std::exp(-static_cast<float>(frameTime) / 0.35f);
-                throttle_ += (throttleTarget_ - throttle_) * smoothing;
+                // Smooth inputs so velocity/steering changes are continuous.
+                const float throttleSmoothing =
+                    1.0f - std::exp(-static_cast<float>(frameTime) / 0.20f);
+                const float steerSmoothing =
+                    1.0f - std::exp(-static_cast<float>(frameTime) / 0.12f);
+                throttle_ += (throttleTarget_ - throttle_) * throttleSmoothing;
+                steer_ += (steerTarget_ - steer_) * steerSmoothing;
 
                 // Fixed-step physics with an accumulator (frame-rate independent).
                 constexpr float kDt = 1.0f / 120.0f;
                 physicsAccumulator_ += frameTime;
                 int steps = 0;
                 while (physicsAccumulator_ >= kDt && steps < 8) {
-                    physics_.step(kDt, throttle_);
+                    physics_.step(kDt, throttle_, steer_);
                     physicsAccumulator_ -= kDt;
                     ++steps;
                 }
                 if (steps == 8) physicsAccumulator_ = 0.0f;
             } else {
                 throttle_ = 0.0f;
+                steer_ = 0.0f;
             }
             if (physicsEnabled_ && now - lastPrint_ > 0.5) {
                 lastPrint_ = now;
                 const btTransform& t = physics_.transform();
+                const btVector3 v = physics_.velocity();
+                const btVector3 u = physics_.up();
+                btVector3 amin, amax;
+                physics_.bodyAabb(amin, amax);
                 std::cout << "car pos=(" << t.getOrigin().x() << ", "
                           << t.getOrigin().y() << ", " << t.getOrigin().z()
-                          << ") throttle=" << throttle_ << std::endl;
+                          << ") vel=(" << v.x() << ", " << v.y() << ", " << v.z()
+                          << ") speed=" << v.length() << " up.y=" << u.y()
+                          << " aabb=(" << amin.x() << "," << amin.y() << "," << amin.z()
+                          << ")-(" << amax.x() << "," << amax.y() << "," << amax.z() << ")"
+                          << " throttle=" << throttle_ << " steer=" << steer_
+                          << " cam=(" << camPos_.x << ", " << camPos_.y << ", "
+                          << camPos_.z << ")"
+                          << std::endl;
             }
+            updateCamera();
             drawFrame();
         }
         vkDeviceWaitIdle(device_);
@@ -3429,7 +4008,7 @@ private:
 
     void updateSceneForPhysics() {
         if (!physicsEnabled_) return;
-        const glm::mat4 carToWorld = btToGlm(physics_.transform());
+        const glm::mat4 carToWorld = btToGlm(physics_.renderTransform());
         bool moved = false;
         for (int c = 0; c < 4 && !moved; ++c) {
             for (int r = 0; r < 4; ++r) {
@@ -3632,6 +4211,7 @@ int main(int argc, char** argv) {
     int captureFrames = 0;
     std::string capturePath, modelPath;
     SceneKind kind = SceneKind::CornellCar;
+    Quality quality = Quality::Low;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--capture" && i + 2 < argc) {
@@ -3642,15 +4222,25 @@ int main(int argc, char** argv) {
             kind = SceneKind::GltfStudio;
         } else if (arg == "--no-car") {
             kind = SceneKind::Cornell;
+        } else if (arg == "--quality" && i + 1 < argc) {
+            const std::string q = argv[++i];
+            if (q == "low") quality = Quality::Low;
+            else if (q == "medium") quality = Quality::Medium;
+            else if (q == "high") quality = Quality::High;
+            else {
+                std::cerr << "Unknown quality: " << q << " (expected low|medium|high)\n";
+                return 1;
+            }
         } else {
             std::cerr << "Usage: vulkan_pbr_cube [--no-car | --model file.gltf] "
-                         "[--capture <frames> <ppm>]\n";
+                         "[--quality low|medium|high] [--capture <frames> <ppm>]\n"
+                      << "  Default quality is 'low' for basic hardware.\n";
             return 1;
         }
     }
     try {
         VulkanRayTracer app;
-        app.run(captureFrames, capturePath, kind, modelPath);
+        app.run(captureFrames, capturePath, kind, modelPath, quality);
     } catch (const std::exception& e) {
         std::cerr << "Fatal error: " << e.what() << '\n';
         return 1;

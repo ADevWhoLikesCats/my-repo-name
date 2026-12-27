@@ -358,6 +358,24 @@ vec3 tracePath(vec3 ro, vec3 dir, bool specularPath, uint startBounce) {
         }
         if (dot(N, V) < 0.0) N = -N;
 
+        // Graphics test: simple transparent glass (marked by params.w).
+        bool isGlass = (mat.params.w > 0.5);
+        if (isGlass) {
+            float cosTheta = clamp(abs(dot(N, V)), 0.0, 1.0);
+            float fresnel = pow(1.0 - cosTheta, 5.0);
+            float reflectProb = mix(0.08, 1.0, fresnel);
+            if (rnd() < reflectProb) {
+                dir = reflect(-V, N);
+                ro = hitPos + Ng * bias + dir * (0.25 * bias);
+                throughput *= vec3(0.90, 0.95, 1.0);
+            } else {
+                ro = hitPos + dir * (bias * 2.0);
+                throughput *= vec3(0.80, 0.92, 1.0);
+            }
+            specularPath = true;
+            continue;
+        }
+
         vec3 emission = mat.emission.rgb;
         if (mat.texIndices.y >= 0.0) emission *= sampleTile(int(mat.texIndices.y), uv).rgb;
         if ((emission.r + emission.g + emission.b) > 0.0) {
@@ -442,10 +460,12 @@ void main() {
     vec4 worldDepth = texelFetch(gWorldPosDepth, px, 0);
 
     vec3 radiance = vec3(0.0);
+    bool enableRtFallbacks = (pc.camUp.w > 0.5);
 
     if (emissiveHit.a < 0.5) {
-        // Sky / background pixel.
-        radiance = vec3(0.0);
+        // Sky / background pixel: subtle vertical gradient (open baseplate arena).
+        float g = clamp(1.0 - float(px.y) / float(pc.height), 0.0, 1.0);
+        radiance = mix(vec3(0.012, 0.013, 0.016), vec3(0.055, 0.060, 0.072), g);
     } else if (emissiveHit.a > 1.5) {
         // Direct hit on emissive surface (e.g., ceiling light).
         radiance = emissiveHit.rgb;
@@ -472,7 +492,7 @@ void main() {
 
         // --- 1. Direct PBR lighting (screen-space contact shadows + off-screen RT shadow) ---
         vec3 directPbr = ssDirect;
-        if (shadowInfo.g < 0.99 && !isMirror) {
+        if (enableRtFallbacks && shadowInfo.g < 0.99 && !isMirror) {
             vec3 lp = light.origin.xyz + light.edgeU.xyz * rnd() + light.edgeV.xyz * rnd();
             vec3 toL = lp - worldPos;
             float dist = length(toL);
@@ -493,9 +513,9 @@ void main() {
             directPbr = vec3(0.0);
         }
 
-        // --- 2. Indirect specular (SSR + off-screen LBVH reflection fallback) ---
+        // --- 2. Indirect specular (SSR + optional off-screen LBVH reflection fallback) ---
         vec3 rtSpec = vec3(0.0);
-        if (ssr.a < 0.999) {
+        if (enableRtFallbacks && ssr.a < 0.999) {
             if (isMirror) {
                 vec3 R = reflect(-V, N);
                 vec3 ro = worldPos + N * bias + R * (0.25 * bias);
@@ -514,19 +534,27 @@ void main() {
                 }
             }
         }
-        vec3 indirectSpec = ssr.rgb + (1.0 - ssr.a) * rtSpec;
+        // When RT fallbacks are disabled, keep SSR result and fill misses with a cheap
+        // environment approximation (avoids black mirrors on basic hardware).
+        vec3 ssrFallback = Fview * vec3(0.18, 0.20, 0.24);
+        vec3 indirectSpec = enableRtFallbacks
+                                ? (ssr.rgb + (1.0 - ssr.a) * rtSpec)
+                                : mix(ssrFallback, ssr.rgb, clamp(ssr.a, 0.0, 1.0));
 
-        // --- 3. Indirect diffuse (SSGI * GTAO + off-screen LBVH GI fallback) ---
+        // --- 3. Indirect diffuse (SSGI * GTAO + optional off-screen LBVH GI fallback) ---
         vec3 indirectDiffuse = vec3(0.0);
         if (!isMirror && metallic < 0.98) {
             vec3 ssDiffuse = kD * albedo * ssgi.rgb * mix(1.0, gtao.r, 0.5);
             vec3 rtDiffuse = vec3(0.0);
-            if (ssgi.a < 0.999) {
+            if (enableRtFallbacks && ssgi.a < 0.999) {
                 vec3 bounceDir = sampleCosineHemisphere(N);
                 vec3 ro = worldPos + N * bias + bounceDir * (0.25 * bias);
                 rtDiffuse = kD * albedo * tracePath(ro, bounceDir, false, 1u);
             }
-            indirectDiffuse = ssgi.a * ssDiffuse + (1.0 - ssgi.a) * rtDiffuse;
+            vec3 ambientFallback = kD * albedo * vec3(0.10, 0.11, 0.13) * gtao.r;
+            indirectDiffuse = enableRtFallbacks
+                                  ? (ssgi.a * ssDiffuse + (1.0 - ssgi.a) * rtDiffuse)
+                                  : max(ssDiffuse, ambientFallback);
         }
 
         radiance = emissiveHit.rgb + directPbr + indirectDiffuse + indirectSpec;

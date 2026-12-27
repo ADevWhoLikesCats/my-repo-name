@@ -38,7 +38,7 @@ layout(set = 0, binding = 5) uniform sampler2D hzbTex;
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outContactShadow;
 
 const float kMaxContactDist = 1.6;
-const int kMaxHzbSteps = 40;
+const int kMaxHzbSteps = 20;
 
 uint rngState;
 float rnd() {

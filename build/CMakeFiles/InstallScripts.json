@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/hrishikesh/vkengine/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
