@@ -1,0 +1,158 @@
+#version 450
+// HZB-accelerated Screen-Space Global Illumination (SSGI).
+//
+// Traces cosine-weighted hemisphere diffuse bounce rays in screen space using
+// the min-Z HZB pyramid and gathers radiance from directLightTex.
+//
+// Outputs RGBA16F:
+//   rgb = average indirect diffuse radiance gathered from on-screen hits
+//   a   = fraction of rays resolved on-screen in [0, 1]
+//         (uncovered fraction 1 - a is filled by off-screen LBVH ray tracing).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform FrameBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    vec4 camPos;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camForward;
+    uvec4 params;
+    uvec4 hzbParams;
+} frame;
+
+layout(set = 0, binding = 1) uniform sampler2D gNormalRough;
+layout(set = 0, binding = 2) uniform sampler2D gEmissive;
+layout(set = 0, binding = 3) uniform sampler2D gWorldPosDepth;
+layout(set = 0, binding = 4) uniform sampler2D directLightTex; // linear sampler
+layout(set = 0, binding = 5) uniform sampler2D hzbTex;         // nearest sampler
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outSsgi;
+
+const float PI = 3.14159265359;
+const int kRays = 2;
+const int kMaxHzbSteps = 32;
+const float kMaxGiDist = 6.0;
+
+uint rngState;
+float rnd() {
+    rngState = rngState * 747796405u + 2891336453u;
+    uint w = ((rngState >> ((rngState >> 28u) + 4u)) ^ rngState) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return float(w) * (1.0 / 4294967296.0);
+}
+
+void buildONB(vec3 N, out vec3 T, out vec3 B) {
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(up, N));
+    B = cross(N, T);
+}
+
+vec3 sampleCosineHemisphere(vec3 N) {
+    float u1 = rnd();
+    float u2 = rnd();
+    float r = sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    vec3 local = vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u1)));
+    vec3 T, B;
+    buildONB(N, T, B);
+    return normalize(T * local.x + B * local.y + N * local.z);
+}
+
+bool projectViewToUvDepth(vec3 vp, out vec2 uv, out float zLin) {
+    zLin = -vp.z;
+    if (zLin <= frame.camUp.w) return false;
+    float tanHalf = frame.camPos.w;
+    float aspect = frame.camRight.w;
+    vec2 ndc = vec2(vp.x / (zLin * aspect * tanHalf), -vp.y / (zLin * tanHalf));
+    uv = ndc * 0.5 + 0.5;
+    return (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint width = frame.params.x;
+    uint height = frame.params.y;
+    if (px.x >= int(width) || px.y >= int(height)) return;
+
+    vec4 emissiveHit = texelFetch(gEmissive, px, 0);
+    if (emissiveHit.a < 0.5 || emissiveHit.a > 1.5) {
+        imageStore(outSsgi, px, vec4(0.0));
+        return;
+    }
+
+    rngState = (frame.params.z + 73u) * 0x9E3779B9u ^
+               (uint(px.x) * 0x85EBCA6Bu) ^ (uint(px.y) * 0xC2B2AE35u) ^ 0x9E3779B9u;
+
+    vec4 worldDepth = texelFetch(gWorldPosDepth, px, 0);
+    vec3 worldPos = worldDepth.xyz;
+    float z0 = worldDepth.w;
+    vec3 N = normalize(texelFetch(gNormalRough, px, 0).xyz);
+
+    vec3 viewOrigin = (frame.view * vec4(worldPos + N * max(0.01 * z0, 0.015), 1.0)).xyz;
+    int maxMip = max(int(frame.hzbParams.z) - 1, 0);
+    float baseStep = max(0.055, 0.02 * z0);
+
+    vec3 radSum = vec3(0.0);
+    float resolvedSum = 0.0;
+
+    for (int r = 0; r < kRays; ++r) {
+        vec3 rayWorld = sampleCosineHemisphere(N);
+        vec3 viewDir = normalize(mat3(frame.view) * rayWorld);
+
+        int mip = 0;
+        float t = baseStep * (0.4 + 0.6 * rnd());
+        bool hit = false;
+        vec2 hitUv = vec2(0.0);
+
+        for (int i = 0; i < kMaxHzbSteps; ++i) {
+            if (t > kMaxGiDist) break;
+            vec3 p = viewOrigin + viewDir * t;
+            vec2 uv;
+            float rayZ;
+            if (!projectViewToUvDepth(p, uv, rayZ)) break;
+
+            float sceneZ = textureLod(hzbTex, uv, float(mip)).r;
+            float stepScale = float(1 << mip);
+
+            if (sceneZ < 1e5 && rayZ > sceneZ) {
+                if (mip == 0) {
+                    float thickness = rayZ - sceneZ;
+                    float maxThickness = max(0.30, 0.12 * sceneZ) + baseStep * 1.5;
+                    if (thickness > 0.008 && thickness < maxThickness) {
+                        vec3 hitN = normalize(textureLod(gNormalRough, uv, 0.0).xyz);
+                        if (dot(hitN, -rayWorld) > 0.0) {
+                            hitUv = uv;
+                            hit = true;
+                            break;
+                        }
+                    }
+                    t += baseStep;
+                } else {
+                    --mip;
+                }
+            } else {
+                t += baseStep * stepScale;
+                mip = min(mip + 1, min(maxMip, 4));
+            }
+        }
+
+        if (hit) {
+            vec2 border = smoothstep(vec2(0.0), vec2(0.07), hitUv) *
+                          smoothstep(vec2(0.0), vec2(0.07), vec2(1.0) - hitUv);
+            float conf = border.x * border.y;
+            vec3 rad = textureLod(directLightTex, hitUv, 0.0).rgb;
+            float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+            if (lum > 8.0) rad *= 8.0 / lum;
+            radSum += rad * conf;
+            resolvedSum += conf;
+        }
+    }
+
+    float coverage = clamp(resolvedSum / float(kRays), 0.0, 1.0);
+    vec3 avgRad = resolvedSum > 1e-4 ? (radSum / resolvedSum) : vec3(0.0);
+    imageStore(outSsgi, px, vec4(avgRad, coverage));
+}

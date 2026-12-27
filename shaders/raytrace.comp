@@ -1,0 +1,544 @@
+#version 450
+// Final hybrid pass: off-screen LBVH ray tracing + compositing over G-buffer,
+// GTAO, screen-space contact shadows, Cook-Torrance direct PBR, SSR, and SSGI.
+//
+// Primary hits come directly from the rasterized G-buffer. The existing LBVH
+// path tracer fills in:
+//   - off-screen / unresolved shadows (where contactShadow.g < 1)
+//   - off-screen / missed reflections (weighted by 1 - ssr.a)
+//   - off-screen / missed diffuse GI bounces (weighted by 1 - ssgi.a)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float PI = 3.14159265359;
+const float INF = 1e30;
+const float EPS = 1e-4;
+const uint INVALID_PRIM = 0xFFFFFFFFu;
+
+struct BvhNode {
+    vec4 bmin;
+    vec4 bmax;
+    uint left;
+    uint right;
+};
+layout(std430, set = 0, binding = 0) readonly buffer NodeBuffer { BvhNode nodes[]; };
+
+struct Prim {
+    vec4 p0;
+    vec4 p1;
+    vec4 p2;
+    vec4 normal;
+    uvec4 meta;
+};
+layout(std430, set = 0, binding = 1) readonly buffer PrimBuffer { Prim prims[]; };
+
+struct Material {
+    vec4 albedo;
+    vec4 emission;
+    vec4 params;
+    vec4 texIndices;
+};
+layout(std430, set = 0, binding = 2) readonly buffer MaterialBuffer { Material materials[]; };
+
+layout(std430, set = 0, binding = 3) buffer AccumBuffer { vec4 accum[]; };
+
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D outImage;
+
+layout(std430, set = 0, binding = 5) readonly buffer LightBuffer {
+    vec4 origin;
+    vec4 edgeU;
+    vec4 edgeV;
+    vec4 normal;
+    vec4 emission;
+} light;
+
+struct Tile {
+    vec4 uvRect;
+    uvec4 flags;
+    vec4 uvTransform;
+};
+layout(set = 0, binding = 6) uniform sampler2D atlasTex;
+layout(std430, set = 0, binding = 7) readonly buffer TileBuffer { Tile tiles[]; };
+
+layout(std140, set = 0, binding = 8) uniform FrameBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    vec4 camPos;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camForward;
+    uvec4 params;
+    uvec4 hzbParams;
+} frame;
+
+// G-buffer + screen-space pass outputs.
+layout(set = 0, binding = 9) uniform sampler2D gAlbedoMetal;
+layout(set = 0, binding = 10) uniform sampler2D gNormalRough;
+layout(set = 0, binding = 11) uniform sampler2D gEmissive;
+layout(set = 0, binding = 12) uniform sampler2D gWorldPosDepth;
+layout(set = 0, binding = 13) uniform sampler2D gtaoTex;
+layout(set = 0, binding = 14) uniform sampler2D contactShadowTex;
+layout(set = 0, binding = 15) uniform sampler2D directLightTex;
+layout(set = 0, binding = 16) uniform sampler2D ssrTex;
+layout(set = 0, binding = 17) uniform sampler2D ssgiTex;
+
+layout(push_constant) uniform Push {
+    vec4 camPos;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camForward;
+    uint sampleIndex;
+    uint width;
+    uint height;
+    uint maxBounces;
+} pc;
+
+uint rngState;
+
+float rnd() {
+    rngState = rngState * 747796405u + 2891336453u;
+    uint w = ((rngState >> ((rngState >> 28u) + 4u)) ^ rngState) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return float(w) * (1.0 / 4294967296.0);
+}
+
+struct Hit {
+    float t;
+    uint prim;
+    vec3 n;
+    vec2 bary;
+};
+
+bool intersectSphere(vec3 ro, vec3 rd, vec4 sphere, float tMax, out float t) {
+    vec3 oc = ro - sphere.xyz;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - sphere.w * sphere.w;
+    float h = b * b - c;
+    if (h < 0.0) return false;
+    h = sqrt(h);
+    float t0 = -b - h;
+    if (t0 > EPS && t0 < tMax) { t = t0; return true; }
+    float t1 = -b + h;
+    if (t1 > EPS && t1 < tMax) { t = t1; return true; }
+    return false;
+}
+
+bool intersectTriangle(vec3 ro, vec3 rd, vec3 v0, vec3 v1, vec3 v2, float tMax,
+                       out float t, out vec2 bary) {
+    vec3 e1 = v1 - v0;
+    vec3 e2 = v2 - v0;
+    vec3 p = cross(rd, e2);
+    float det = dot(e1, p);
+    if (abs(det) < 1e-8) return false;
+    float invDet = 1.0 / det;
+    vec3 s = ro - v0;
+    float u = dot(s, p) * invDet;
+    if (u < 0.0 || u > 1.0) return false;
+    vec3 q = cross(s, e1);
+    float v = dot(rd, q) * invDet;
+    if (v < 0.0 || u + v > 1.0) return false;
+    t = dot(e2, q) * invDet;
+    bary = vec2(u, v);
+    return t > EPS && t < tMax;
+}
+
+Hit trace(vec3 ro, vec3 rd, float tMax) {
+    Hit hit;
+    hit.t = tMax;
+    hit.prim = INVALID_PRIM;
+    hit.n = vec3(0.0);
+    hit.bary = vec2(0.0);
+
+    vec3 sd = vec3(rd.x >= 0.0 ? 1.0 : -1.0,
+                   rd.y >= 0.0 ? 1.0 : -1.0,
+                   rd.z >= 0.0 ? 1.0 : -1.0);
+    vec3 invDir = sd / max(abs(rd), vec3(1e-8));
+
+    uint stack[64];
+    uint sp = 0u;
+    stack[sp++] = 0u;
+
+    while (sp > 0u) {
+        uint ni = stack[--sp];
+        BvhNode node = nodes[ni];
+
+        vec3 t0 = (node.bmin.xyz - ro) * invDir;
+        vec3 t1 = (node.bmax.xyz - ro) * invDir;
+        vec3 tsm = min(t0, t1);
+        vec3 tbg = max(t0, t1);
+        float tNear = max(max(tsm.x, tsm.y), max(tsm.z, 0.0));
+        float tFar = min(min(tbg.x, tbg.y), min(tbg.z, hit.t));
+        if (tNear > tFar) continue;
+
+        if (node.right == INVALID_PRIM) {
+            uint pi = node.left;
+            Prim prim = prims[pi];
+            float t;
+            vec2 bary;
+            if (prim.meta.x == 0u) {
+                if (intersectTriangle(ro, rd, prim.p0.xyz, prim.p1.xyz, prim.p2.xyz,
+                                      hit.t, t, bary)) {
+                    hit.t = t;
+                    hit.prim = pi;
+                    hit.n = prim.normal.xyz;
+                    hit.bary = bary;
+                }
+            } else {
+                if (intersectSphere(ro, rd, prim.p0, hit.t, t)) {
+                    hit.t = t;
+                    hit.prim = pi;
+                    hit.n = normalize(ro + rd * t - prim.p0.xyz);
+                    hit.bary = vec2(0.0);
+                }
+            }
+        } else {
+            stack[sp++] = node.left;
+            stack[sp++] = node.right;
+        }
+    }
+    return hit;
+}
+
+float wrapCoord(float x, uint mode) {
+    if (mode == 1u) return clamp(x, 0.0, 1.0);
+    if (mode == 2u) {
+        x = fract(x * 0.5) * 2.0;
+        return x > 1.0 ? 2.0 - x : x;
+    }
+    return fract(x);
+}
+
+vec3 srgbToLinear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)),
+               step(vec3(0.04045), c));
+}
+
+vec4 sampleTile(int idx, vec2 uv) {
+    if (idx < 0 || idx >= int(tiles.length())) return vec4(1.0);
+    Tile tile = tiles[idx];
+    vec2 t = vec2(wrapCoord(uv.x, tile.flags.x), wrapCoord(uv.y, tile.flags.y));
+    vec2 scaled = t * tile.uvTransform.zw;
+    float rot = uintBitsToFloat(tile.flags.w);
+    float cr = cos(rot), sr = sin(rot);
+    t = vec2(cr * scaled.x - sr * scaled.y, sr * scaled.x + cr * scaled.y) +
+        tile.uvTransform.xy;
+    t = vec2(wrapCoord(t.x, tile.flags.x), wrapCoord(t.y, tile.flags.y));
+    vec2 inset = vec2(0.5) / vec2(textureSize(atlasTex, 0));
+    t = clamp(t, inset, vec2(1.0) - inset);
+    vec4 c = texture(atlasTex, tile.uvRect.xy + t * tile.uvRect.zw);
+    return vec4(tile.flags.z != 0u ? srgbToLinear(c.rgb) : c.rgb, c.a);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    float m = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float m2 = m * m;
+    return F0 + (1.0 - F0) * (m2 * m2 * m);
+}
+
+float distributionGGX(float NdotH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-7);
+}
+
+float visibilityGGXCorrelated(float NdotV, float NdotL, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ggxV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float ggxL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    return 0.5 / max(ggxV + ggxL, 1e-6);
+}
+
+vec3 evalGGX(vec3 N, vec3 V, vec3 L, float roughness, vec3 F0) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+    float D = distributionGGX(NdotH, roughness);
+    float Vis = visibilityGGXCorrelated(NdotV, NdotL, roughness);
+    vec3 F = fresnelSchlick(VdotH, F0);
+    return D * Vis * F;
+}
+
+vec3 evalPbrDirect(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic,
+                   float roughness, vec3 F0) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+    float D = distributionGGX(NdotH, roughness);
+    float Vis = visibilityGGXCorrelated(NdotV, NdotL, roughness);
+    vec3 F = fresnelSchlick(VdotH, F0);
+    vec3 specular = D * Vis * F;
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / PI + specular) * NdotL;
+}
+
+float ggxPdf(vec3 N, vec3 V, vec3 H, float roughness) {
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+    return distributionGGX(NdotH, roughness) * NdotH / (4.0 * VdotH + 1e-6);
+}
+
+void buildONB(vec3 N, out vec3 T, out vec3 B) {
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(up, N));
+    B = cross(N, T);
+}
+
+vec3 sampleCosineHemisphere(vec3 N) {
+    float u1 = rnd();
+    float u2 = rnd();
+    float r = sqrt(u1);
+    float phi = 2.0 * PI * u2;
+    vec3 local = vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u1)));
+    vec3 T, B;
+    buildONB(N, T, B);
+    return normalize(T * local.x + B * local.y + N * local.z);
+}
+
+vec3 sampleGGXHalfVector(vec3 N, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float u1 = rnd();
+    float u2 = rnd();
+    float phi = 2.0 * PI * u2;
+    float cosTheta = sqrt((1.0 - u1) / max(1.0 + (a2 - 1.0) * u1, 1e-6));
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    vec3 T, B;
+    buildONB(N, T, B);
+    return normalize(T * (sinTheta * cos(phi)) + B * (sinTheta * sin(phi)) + N * cosTheta);
+}
+
+// Multi-bounce LBVH path tracer used for off-screen reflections, off-screen GI,
+// and unresolved bounce rays.
+vec3 tracePath(vec3 ro, vec3 dir, bool specularPath, uint startBounce) {
+    vec3 radiance = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+
+    for (uint bounce = startBounce; bounce < pc.maxBounces; ++bounce) {
+        Hit hit = trace(ro, dir, INF);
+        if (hit.prim == INVALID_PRIM) break;
+
+        Prim prim = prims[hit.prim];
+        Material mat = materials[prim.meta.y];
+        vec3 N = normalize(hit.n);
+        vec3 V = -dir;
+        vec3 hitPos = ro + dir * hit.t;
+        vec3 Ng = prim.meta.x == 0u
+                      ? normalize(cross(prim.p1.xyz - prim.p0.xyz,
+                                        prim.p2.xyz - prim.p0.xyz))
+                      : normalize(hitPos - prim.p0.xyz);
+        if (dot(Ng, V) < 0.0) Ng = -Ng;
+        const float bias = max(5e-4 * hit.t, 1e-3);
+
+        vec2 uv = vec2(0.0);
+        if (prim.meta.x == 0u) {
+            vec2 uv0 = vec2(prim.p0.w, prim.p1.w);
+            vec2 uv1 = vec2(prim.p2.w, prim.normal.w);
+            vec2 uv2 = vec2(uintBitsToFloat(prim.meta.z), uintBitsToFloat(prim.meta.w));
+            uv = uv0 + (uv1 - uv0) * hit.bary.x + (uv2 - uv0) * hit.bary.y;
+        }
+
+        vec4 baseTex = vec4(1.0);
+        if (mat.texIndices.x >= 0.0) {
+            baseTex = sampleTile(int(mat.texIndices.x), uv);
+            if (mat.albedo.a > 0.0 && baseTex.a < mat.albedo.a) {
+                ro = hitPos + dir * bias;
+                continue;
+            }
+        }
+        if (dot(N, V) < 0.0) N = -N;
+
+        vec3 emission = mat.emission.rgb;
+        if (mat.texIndices.y >= 0.0) emission *= sampleTile(int(mat.texIndices.y), uv).rgb;
+        if ((emission.r + emission.g + emission.b) > 0.0) {
+            if (specularPath) radiance += throughput * emission;
+            break;
+        }
+
+        vec3 albedo = mat.albedo.rgb * baseTex.rgb;
+        float metallic = mat.params.x;
+        float roughness = mat.params.y;
+        if (mat.texIndices.z >= 0.0) {
+            vec3 mr = sampleTile(int(mat.texIndices.z), uv).rgb;
+            roughness *= mr.g;
+            metallic *= mr.b;
+        }
+        roughness = clamp(roughness, 0.001, 1.0);
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        bool isMirror = (metallic > 0.5 && roughness < 0.05);
+
+        // Next-event estimation to the rectangular ceiling light.
+        if (!isMirror) {
+            vec3 lp = light.origin.xyz + light.edgeU.xyz * rnd() + light.edgeV.xyz * rnd();
+            vec3 toL = lp - hitPos;
+            float dist = length(toL);
+            vec3 L = toL / max(dist, 1e-6);
+            float NdotL = dot(N, L);
+            float cosLight = abs(dot(light.normal.xyz, -L));
+            if (NdotL > 0.0 && cosLight > 1e-4) {
+                if (trace(hitPos + Ng * bias, L, dist - bias).prim == INVALID_PRIM) {
+                    float area = length(cross(light.edgeU.xyz, light.edgeV.xyz));
+                    float pdfLight = (dist * dist) / max(area * cosLight, 1e-6);
+                    vec3 brdf = evalPbrDirect(N, V, L, albedo, metallic, roughness, F0);
+                    radiance += throughput * brdf * light.emission.rgb / pdfLight;
+                }
+            }
+        }
+
+        if (isMirror) {
+            vec3 F = fresnelSchlick(max(dot(N, V), 0.0), F0);
+            dir = reflect(-V, N);
+            ro = hitPos + Ng * bias + dir * (0.25 * bias);
+            throughput *= F;
+            specularPath = true;
+        } else if (metallic > 0.5) {
+            vec3 H = sampleGGXHalfVector(N, roughness);
+            vec3 L = reflect(-V, H);
+            if (dot(N, L) <= 0.0) break;
+            vec3 f = evalGGX(N, V, L, roughness, F0);
+            float pdf = ggxPdf(N, V, H, roughness);
+            if (pdf <= 1e-8) break;
+            throughput *= f * max(dot(N, L), 0.0) / pdf;
+            dir = L;
+            ro = hitPos + Ng * bias + dir * (0.25 * bias);
+            specularPath = false;
+        } else {
+            dir = sampleCosineHemisphere(N);
+            ro = hitPos + Ng * bias + dir * (0.25 * bias);
+            throughput *= albedo;
+            specularPath = false;
+        }
+
+        if (bounce >= 3u) {
+            float p = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+            if (rnd() > p) break;
+            throughput /= p;
+        }
+    }
+    return radiance;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.width) || px.y >= int(pc.height)) return;
+    uint idx = uint(px.y) * pc.width + uint(px.x);
+
+    rngState = (pc.sampleIndex + 1u) * 0x9E3779B9u ^
+               (uint(px.x) * 0x85EBCA6Bu) ^ (uint(px.y) * 0xC2B2AE35u) ^ 0xA511E9B3u;
+
+    vec4 emissiveHit = texelFetch(gEmissive, px, 0);
+    vec4 albedoMetal = texelFetch(gAlbedoMetal, px, 0);
+    vec4 normalRough = texelFetch(gNormalRough, px, 0);
+    vec4 worldDepth = texelFetch(gWorldPosDepth, px, 0);
+
+    vec3 radiance = vec3(0.0);
+
+    if (emissiveHit.a < 0.5) {
+        // Sky / background pixel.
+        radiance = vec3(0.0);
+    } else if (emissiveHit.a > 1.5) {
+        // Direct hit on emissive surface (e.g., ceiling light).
+        radiance = emissiveHit.rgb;
+    } else {
+        vec3 albedo = albedoMetal.rgb;
+        float metallic = clamp(albedoMetal.a, 0.0, 1.0);
+        vec3 N = normalize(normalRough.xyz);
+        float roughness = clamp(normalRough.a, 0.001, 1.0);
+        vec3 worldPos = worldDepth.xyz;
+        float viewDepth = worldDepth.w;
+        vec3 V = normalize(pc.camPos.xyz - worldPos);
+        if (dot(N, V) < 0.0) N = -N;
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        vec3 Fview = fresnelSchlick(max(dot(N, V), 0.0), F0);
+        vec3 kD = (vec3(1.0) - Fview) * (1.0 - metallic);
+        bool isMirror = (metallic > 0.5 && roughness < 0.05);
+        const float bias = max(5e-4 * viewDepth, 1.5e-3);
+
+        vec4 gtao = texelFetch(gtaoTex, px, 0);
+        vec2 shadowInfo = texelFetch(contactShadowTex, px, 0).rg;
+        vec3 ssDirect = max(texelFetch(directLightTex, px, 0).rgb - emissiveHit.rgb, vec3(0.0));
+        vec4 ssr = texelFetch(ssrTex, px, 0);
+        vec4 ssgi = texelFetch(ssgiTex, px, 0);
+
+        // --- 1. Direct PBR lighting (screen-space contact shadows + off-screen RT shadow) ---
+        vec3 directPbr = ssDirect;
+        if (shadowInfo.g < 0.99 && !isMirror) {
+            vec3 lp = light.origin.xyz + light.edgeU.xyz * rnd() + light.edgeV.xyz * rnd();
+            vec3 toL = lp - worldPos;
+            float dist = length(toL);
+            vec3 L = toL / max(dist, 1e-6);
+            float NdotL = dot(N, L);
+            float cosLight = abs(dot(light.normal.xyz, -L));
+            vec3 rtDirect = vec3(0.0);
+            if (NdotL > 0.0 && cosLight > 1e-4) {
+                if (trace(worldPos + N * bias, L, dist - bias).prim == INVALID_PRIM) {
+                    float area = length(cross(light.edgeU.xyz, light.edgeV.xyz));
+                    float pdfLight = (dist * dist) / max(area * cosLight, 1e-6);
+                    vec3 brdf = evalPbrDirect(N, V, L, albedo, metallic, roughness, F0);
+                    rtDirect = brdf * light.emission.rgb / pdfLight;
+                }
+            }
+            directPbr = mix(rtDirect, ssDirect, shadowInfo.g);
+        } else if (isMirror) {
+            directPbr = vec3(0.0);
+        }
+
+        // --- 2. Indirect specular (SSR + off-screen LBVH reflection fallback) ---
+        vec3 rtSpec = vec3(0.0);
+        if (ssr.a < 0.999) {
+            if (isMirror) {
+                vec3 R = reflect(-V, N);
+                vec3 ro = worldPos + N * bias + R * (0.25 * bias);
+                rtSpec = Fview * tracePath(ro, R, true, 1u);
+            } else {
+                vec3 H = sampleGGXHalfVector(N, roughness);
+                vec3 L = reflect(-V, H);
+                if (dot(N, L) > 0.0) {
+                    vec3 f = evalGGX(N, V, L, roughness, F0);
+                    float pdf = ggxPdf(N, V, H, roughness);
+                    if (pdf > 1e-8) {
+                        vec3 weight = f * max(dot(N, L), 0.0) / pdf;
+                        vec3 ro = worldPos + N * bias + L * (0.25 * bias);
+                        rtSpec = weight * tracePath(ro, L, false, 1u);
+                    }
+                }
+            }
+        }
+        vec3 indirectSpec = ssr.rgb + (1.0 - ssr.a) * rtSpec;
+
+        // --- 3. Indirect diffuse (SSGI * GTAO + off-screen LBVH GI fallback) ---
+        vec3 indirectDiffuse = vec3(0.0);
+        if (!isMirror && metallic < 0.98) {
+            vec3 ssDiffuse = kD * albedo * ssgi.rgb * mix(1.0, gtao.r, 0.5);
+            vec3 rtDiffuse = vec3(0.0);
+            if (ssgi.a < 0.999) {
+                vec3 bounceDir = sampleCosineHemisphere(N);
+                vec3 ro = worldPos + N * bias + bounceDir * (0.25 * bias);
+                rtDiffuse = kD * albedo * tracePath(ro, bounceDir, false, 1u);
+            }
+            indirectDiffuse = ssgi.a * ssDiffuse + (1.0 - ssgi.a) * rtDiffuse;
+        }
+
+        radiance = emissiveHit.rgb + directPbr + indirectDiffuse + indirectSpec;
+    }
+
+    float lum = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > 20.0) radiance *= 20.0 / lum;
+
+    vec4 prev = (pc.sampleIndex == 0u) ? vec4(0.0) : accum[idx];
+    vec4 total = prev + vec4(radiance, 0.0);
+    accum[idx] = total;
+
+    float invSamples = 1.0 / float(pc.sampleIndex + 1u);
+    imageStore(outImage, px, vec4(total.rgb * invSamples, 1.0));
+}

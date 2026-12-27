@@ -1,0 +1,140 @@
+#version 450
+// Physically-based direct lighting pass (Cook-Torrance GGX + energy-conserving
+// Lambertian diffuse) evaluated from the G-buffer against the rectangular area
+// light, modulated by screen-space contact shadows.
+//
+// Writes directLightImage (RGBA16F), which is also sampled by SSR and SSGI.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform FrameBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    vec4 camPos;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camForward;
+    uvec4 params;
+    uvec4 hzbParams;
+} frame;
+
+layout(std430, set = 0, binding = 1) readonly buffer LightBuffer {
+    vec4 origin;
+    vec4 edgeU;
+    vec4 edgeV;
+    vec4 normal;
+    vec4 emission;
+} light;
+
+layout(set = 0, binding = 2) uniform sampler2D gAlbedoMetal;
+layout(set = 0, binding = 3) uniform sampler2D gNormalRough;
+layout(set = 0, binding = 4) uniform sampler2D gEmissive;
+layout(set = 0, binding = 5) uniform sampler2D gWorldPosDepth;
+layout(set = 0, binding = 6) uniform sampler2D contactShadowTex;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D outDirectLight;
+
+const float PI = 3.14159265359;
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    float m = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float m2 = m * m;
+    return F0 + (1.0 - F0) * (m2 * m2 * m);
+}
+
+float distributionGGX(float NdotH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-7);
+}
+
+// Height-correlated Smith GGX visibility term: G / (4 * NdotV * NdotL).
+float visibilityGGXCorrelated(float NdotV, float NdotL, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ggxV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float ggxL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    return 0.5 / max(ggxV + ggxL, 1e-6);
+}
+
+vec3 evalPbrDirect(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic,
+                   float roughness, vec3 F0) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    float D = distributionGGX(NdotH, roughness);
+    float Vis = visibilityGGXCorrelated(NdotV, NdotL, roughness);
+    vec3 F = fresnelSchlick(VdotH, F0);
+
+    vec3 specular = D * Vis * F;
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 diffuse = kD * albedo / PI;
+    return (diffuse + specular) * NdotL;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint width = frame.params.x;
+    uint height = frame.params.y;
+    if (px.x >= int(width) || px.y >= int(height)) return;
+
+    vec4 emissiveHit = texelFetch(gEmissive, px, 0);
+    if (emissiveHit.a < 0.5) {
+        imageStore(outDirectLight, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    if (emissiveHit.a > 1.5) {
+        imageStore(outDirectLight, px, vec4(emissiveHit.rgb, 1.0));
+        return;
+    }
+
+    vec4 albedoMetal = texelFetch(gAlbedoMetal, px, 0);
+    vec4 normalRough = texelFetch(gNormalRough, px, 0);
+    vec4 worldDepth = texelFetch(gWorldPosDepth, px, 0);
+    vec2 shadowInfo = texelFetch(contactShadowTex, px, 0).rg;
+
+    vec3 albedo = albedoMetal.rgb;
+    float metallic = clamp(albedoMetal.a, 0.0, 1.0);
+    vec3 N = normalize(normalRough.xyz);
+    float roughness = clamp(normalRough.a, 0.001, 1.0);
+    vec3 worldPos = worldDepth.xyz;
+    vec3 V = normalize(frame.camPos.xyz - worldPos);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+
+    // 2x2 stratified integration over the rectangular ceiling area light.
+    float area = length(cross(light.edgeU.xyz, light.edgeV.xyz));
+    vec3 directSum = vec3(0.0);
+    const vec2 offsets[4] = vec2[4](
+        vec2(0.25, 0.25), vec2(0.75, 0.25),
+        vec2(0.25, 0.75), vec2(0.75, 0.75)
+    );
+    for (int i = 0; i < 4; ++i) {
+        vec3 lp = light.origin.xyz + light.edgeU.xyz * offsets[i].x +
+                  light.edgeV.xyz * offsets[i].y;
+        vec3 toL = lp - worldPos;
+        float dist2 = max(dot(toL, toL), 1e-6);
+        float dist = sqrt(dist2);
+        vec3 L = toL / dist;
+        float cosLight = abs(dot(light.normal.xyz, -L));
+        if (cosLight <= 1e-4 || dot(N, L) <= 0.0) continue;
+
+        float invPdf = (area * cosLight) / dist2;
+        vec3 brdf = evalPbrDirect(N, V, L, albedo, metallic, roughness, F0);
+        directSum += brdf * light.emission.rgb * invPdf;
+    }
+
+    vec3 color = emissiveHit.rgb + (directSum * 0.25) * shadowInfo.r;
+    // Clamp extreme specular spikes in the screen-space radiance buffer so
+    // SSR/SSGI remain stable.
+    float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > 20.0) color *= 20.0 / lum;
+
+    imageStore(outDirectLight, px, vec4(color, 1.0));
+}

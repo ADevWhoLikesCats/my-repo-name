@@ -1,0 +1,178 @@
+#version 450
+// Ground-Truth Ambient Occlusion (GTAO, Jimenez et al. 2016) accelerated with
+// the linear min-Z HZB pyramid.
+//
+// Outputs RGBA16F:
+//   r   = scalar ambient occlusion in [0, 1]
+//   gba = world-space bent normal
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform FrameBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    vec4 camPos;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camForward;
+    uvec4 params;
+    uvec4 hzbParams;
+} frame;
+
+layout(set = 0, binding = 1) uniform sampler2D gNormalRough;
+layout(set = 0, binding = 2) uniform sampler2D gWorldPosDepth;
+layout(set = 0, binding = 3) uniform sampler2D gEmissive;
+layout(set = 0, binding = 4) uniform sampler2D hzbTex;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outGtao;
+
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+const int kSlices = 4;
+const int kSteps = 4;
+const float kRadius = 0.85;      // world-space AO radius
+const float kFalloffRange = 0.6; // smooth distance falloff fraction
+const float kPower = 1.1;
+
+float interleavedGradientNoise(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 viewPosFromUvDepth(vec2 uv, float zLin) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    float tanHalf = frame.camPos.w;
+    float aspect = frame.camRight.w;
+    return vec3(ndc.x * aspect * tanHalf * zLin,
+                -ndc.y * tanHalf * zLin,
+                -zLin);
+}
+
+// Closed-form arc integral for one side of a slice.
+float integrateArc(float h, float n, float cosN) {
+    return 0.25 * (-cos(2.0 * h - n) + cosN + 2.0 * h * sin(n));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint width = frame.params.x;
+    uint height = frame.params.y;
+    if (px.x >= int(width) || px.y >= int(height)) return;
+
+    vec2 res = vec2(width, height);
+    vec2 invRes = 1.0 / res;
+    vec2 uv = (vec2(px) + 0.5) * invRes;
+
+    vec4 emissiveHit = texelFetch(gEmissive, px, 0);
+    if (emissiveHit.a < 0.5 || emissiveHit.a > 1.5) {
+        imageStore(outGtao, px, vec4(1.0, 0.0, 1.0, 0.0));
+        return;
+    }
+
+    vec4 worldDepth = texelFetch(gWorldPosDepth, px, 0);
+    float z0 = worldDepth.w;
+    vec3 Nworld = normalize(texelFetch(gNormalRough, px, 0).xyz);
+    vec3 Nview = normalize(mat3(frame.view) * Nworld);
+    vec3 Pview = viewPosFromUvDepth(uv, z0);
+    vec3 Vview = normalize(-Pview);
+
+    float tanHalf = frame.camPos.w;
+    float pixelsPerMeter = (0.5 * float(height)) / max(z0 * tanHalf, 1e-4);
+    float screenRadius = clamp(kRadius * pixelsPerMeter, 3.0, 128.0);
+    float maxMip = float(max(int(frame.hzbParams.z) - 1, 0));
+
+    // Temporal golden-ratio rotation + spatial interleaved gradient noise.
+    float sampleIdx = float(frame.params.z);
+    float noisePhi = fract(interleavedGradientNoise(vec2(px)) + sampleIdx * 0.6180339887);
+    float noiseStep = fract(interleavedGradientNoise(vec2(px) + vec2(37.0, 17.0)) +
+                            sampleIdx * 0.3819660113);
+
+    float visibility = 0.0;
+    vec3 bentView = vec3(0.0);
+
+    for (int s = 0; s < kSlices; ++s) {
+        float phi = (PI / float(kSlices)) * (float(s) + noisePhi);
+        vec2 dir = vec2(cos(phi), sin(phi));
+        // View-space slice direction (flip Y because screen +Y is view -Y).
+        vec3 dirView = vec3(dir.x, -dir.y, 0.0);
+
+        // Project normal onto the slice plane spanned by (dirView, Vview).
+        vec3 orthoDir = normalize(dirView - Vview * dot(dirView, Vview));
+        vec3 axis = cross(orthoDir, Vview);
+        vec3 projN = Nview - axis * dot(Nview, axis);
+        float projNLen = length(projN);
+        if (projNLen < 1e-5) {
+            visibility += 1.0;
+            bentView += Nview;
+            continue;
+        }
+        vec3 projNDir = projN / projNLen;
+        float cosN = clamp(dot(projNDir, Vview), -1.0, 1.0);
+        float signN = dot(orthoDir, projNDir) >= 0.0 ? 1.0 : -1.0;
+        float n = signN * acos(cosN);
+
+        float cosH1 = -1.0;
+        float cosH2 = -1.0;
+
+        for (int side = -1; side <= 1; side += 2) {
+            float cosH = cos(n + float(side) * HALF_PI);
+            for (int step = 1; step <= kSteps; ++step) {
+                float t = (float(step) - 0.5 + noiseStep * 0.8) / float(kSteps);
+                // Quadratic distribution concentrates steps near contact crevices.
+                float offsetPx = max(t * t * screenRadius, 1.5);
+                vec2 sampleUv = uv + float(side) * dir * offsetPx * invRes;
+                if (sampleUv.x < 0.0 || sampleUv.x > 1.0 ||
+                    sampleUv.y < 0.0 || sampleUv.y > 1.0) {
+                    continue;
+                }
+
+                // HZB mip selection proportional to step footprint.
+                float mip = clamp(floor(log2(max(offsetPx * 0.35, 1.0))), 0.0, maxMip);
+                float sampleZ = textureLod(hzbTex, sampleUv, mip).r;
+                if (sampleZ >= 1e5 || sampleZ <= 0.0) continue;
+
+                vec3 Sview = viewPosFromUvDepth(sampleUv, sampleZ);
+                vec3 delta = Sview - Pview;
+                float dist = length(delta);
+                if (dist < 1e-4) continue;
+
+                float sampleCos = dot(delta / dist, Vview);
+                // Distance falloff prevents distant foreground edges causing dark halos.
+                float falloffStart = kRadius * (1.0 - kFalloffRange);
+                float falloff = clamp((kRadius - dist) / max(kRadius - falloffStart, 1e-4),
+                                      0.0, 1.0);
+                // Thickness attenuation for very thick discontinuities.
+                float thickness = smoothstep(kRadius * 1.4, kRadius * 0.6, dist);
+                float weight = falloff * thickness;
+                if (weight > 0.0) {
+                    float adjusted = mix(cos(n + float(side) * HALF_PI), sampleCos, weight);
+                    cosH = max(cosH, adjusted);
+                }
+            }
+            if (side > 0) cosH1 = cosH;
+            else cosH2 = cosH;
+        }
+
+        float h1 = acos(clamp(cosH1, -1.0, 1.0));
+        float h2 = -acos(clamp(cosH2, -1.0, 1.0));
+
+        // Clamp horizons to the hemisphere around the projected normal.
+        h1 = n + clamp(h1 - n, -HALF_PI, HALF_PI);
+        h2 = n + clamp(h2 - n, -HALF_PI, HALF_PI);
+
+        float sliceVis = integrateArc(h1, n, cosN) + integrateArc(h2, n, cosN);
+        visibility += projNLen * clamp(sliceVis, 0.0, 1.0);
+
+        float bentAngle = 0.5 * (h1 + h2);
+        bentView += projNLen * (Vview * cos(bentAngle) + orthoDir * sin(bentAngle));
+    }
+
+    float ao = clamp(visibility / float(kSlices), 0.0, 1.0);
+    ao = pow(ao, kPower);
+
+    vec3 bentWorld = length(bentView) > 1e-4
+                         ? normalize(mat3(frame.invView) * normalize(bentView))
+                         : Nworld;
+    imageStore(outGtao, px, vec4(ao, bentWorld));
+}

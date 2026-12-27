@@ -1,0 +1,206 @@
+#version 450
+// HZB-accelerated Screen-Space Reflections (SSR) with GGX importance sampling.
+//
+// Outputs RGBA16F:
+//   rgb = reflected radiance * confidence
+//   a   = confidence in [0, 1] (0 = miss / off-screen -> off-screen RT fallback)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform FrameBlock {
+    mat4 view;
+    mat4 proj;
+    mat4 viewProj;
+    mat4 invView;
+    mat4 invProj;
+    vec4 camPos;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camForward;
+    uvec4 params;
+    uvec4 hzbParams;
+} frame;
+
+layout(set = 0, binding = 1) uniform sampler2D gAlbedoMetal;
+layout(set = 0, binding = 2) uniform sampler2D gNormalRough;
+layout(set = 0, binding = 3) uniform sampler2D gEmissive;
+layout(set = 0, binding = 4) uniform sampler2D gWorldPosDepth;
+layout(set = 0, binding = 5) uniform sampler2D directLightTex; // linear sampler
+layout(set = 0, binding = 6) uniform sampler2D hzbTex;         // nearest sampler
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D outSsr;
+
+const float PI = 3.14159265359;
+const float kMaxRayDist = 14.0;
+const int kMaxHzbSteps = 56;
+const float kMaxSsrRoughness = 0.72;
+
+uint rngState;
+float rnd() {
+    rngState = rngState * 747796405u + 2891336453u;
+    uint w = ((rngState >> ((rngState >> 28u) + 4u)) ^ rngState) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return float(w) * (1.0 / 4294967296.0);
+}
+
+void buildONB(vec3 N, out vec3 T, out vec3 B) {
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(up, N));
+    B = cross(N, T);
+}
+
+vec3 sampleGGXHalfVector(vec3 N, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float u1 = rnd();
+    float u2 = rnd();
+    float phi = 2.0 * PI * u2;
+    float cosTheta = sqrt((1.0 - u1) / max(1.0 + (a2 - 1.0) * u1, 1e-6));
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    vec3 T, B;
+    buildONB(N, T, B);
+    return normalize(T * (sinTheta * cos(phi)) + B * (sinTheta * sin(phi)) + N * cosTheta);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    float m = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float m2 = m * m;
+    return F0 + (1.0 - F0) * (m2 * m2 * m);
+}
+
+bool projectViewToUvDepth(vec3 vp, out vec2 uv, out float zLin) {
+    zLin = -vp.z;
+    if (zLin <= frame.camUp.w) return false;
+    float tanHalf = frame.camPos.w;
+    float aspect = frame.camRight.w;
+    vec2 ndc = vec2(vp.x / (zLin * aspect * tanHalf), -vp.y / (zLin * tanHalf));
+    uv = ndc * 0.5 + 0.5;
+    return (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    uint width = frame.params.x;
+    uint height = frame.params.y;
+    if (px.x >= int(width) || px.y >= int(height)) return;
+
+    vec4 emissiveHit = texelFetch(gEmissive, px, 0);
+    if (emissiveHit.a < 0.5 || emissiveHit.a > 1.5) {
+        imageStore(outSsr, px, vec4(0.0));
+        return;
+    }
+
+    vec4 albedoMetal = texelFetch(gAlbedoMetal, px, 0);
+    vec4 normalRough = texelFetch(gNormalRough, px, 0);
+    vec4 worldDepth = texelFetch(gWorldPosDepth, px, 0);
+
+    vec3 albedo = albedoMetal.rgb;
+    float metallic = clamp(albedoMetal.a, 0.0, 1.0);
+    vec3 N = normalize(normalRough.xyz);
+    float roughness = clamp(normalRough.a, 0.001, 1.0);
+    float z0 = worldDepth.w;
+
+    // Very rough dielectrics are dominated by diffuse/SSGI rather than sharp SSR.
+    if (roughness > kMaxSsrRoughness && metallic < 0.5) {
+        imageStore(outSsr, px, vec4(0.0));
+        return;
+    }
+
+    rngState = (frame.params.z + 31u) * 0x9E3779B9u ^
+               (uint(px.x) * 0x85EBCA6Bu) ^ (uint(px.y) * 0xC2B2AE35u) ^ 0xA511E9B3u;
+
+    vec3 worldPos = worldDepth.xyz;
+    vec3 V = normalize(frame.camPos.xyz - worldPos);
+    bool isMirror = (metallic > 0.5 && roughness < 0.05);
+    vec3 H = isMirror ? N : sampleGGXHalfVector(N, roughness);
+    vec3 R = reflect(-V, H);
+    if (dot(N, R) <= 0.0) {
+        imageStore(outSsr, px, vec4(0.0));
+        return;
+    }
+
+    vec3 viewOrigin = (frame.view * vec4(worldPos + N * max(0.008 * z0, 0.012), 1.0)).xyz;
+    vec3 viewDir = normalize(mat3(frame.view) * R);
+
+    int maxMip = max(int(frame.hzbParams.z) - 1, 0);
+    int mip = 0;
+    float baseStep = max(0.035, 0.014 * z0);
+    float t = baseStep * (0.5 + 0.5 * rnd());
+
+    bool hit = false;
+    vec2 hitUv = vec2(0.0);
+    float hitT = 0.0;
+
+    for (int i = 0; i < kMaxHzbSteps; ++i) {
+        if (t > kMaxRayDist) break;
+        vec3 p = viewOrigin + viewDir * t;
+        vec2 uv;
+        float rayZ;
+        if (!projectViewToUvDepth(p, uv, rayZ)) break; // off-screen -> RT fallback
+
+        float sceneZ = textureLod(hzbTex, uv, float(mip)).r;
+        float stepScale = float(1 << mip);
+
+        if (sceneZ < 1e5 && rayZ > sceneZ) {
+            if (mip == 0) {
+                float thickness = rayZ - sceneZ;
+                float maxThickness = max(0.18, 0.075 * sceneZ) + baseStep * 1.5;
+                if (thickness > 0.005 && thickness < maxThickness) {
+                    vec3 hitN = normalize(textureLod(gNormalRough, uv, 0.0).xyz);
+                    // Reject back-facing surfaces relative to incoming reflection ray.
+                    if (dot(hitN, -R) > -0.05) {
+                        // One binary-search refinement pass at mip 0.
+                        float tLo = max(t - baseStep, 0.0);
+                        float tHi = t;
+                        for (int r = 0; r < 4; ++r) {
+                            float tMid = 0.5 * (tLo + tHi);
+                            vec2 midUv;
+                            float midZ;
+                            if (projectViewToUvDepth(viewOrigin + viewDir * tMid, midUv, midZ)) {
+                                float midScene = textureLod(hzbTex, midUv, 0.0).r;
+                                if (midScene < 1e5 && midZ > midScene) tHi = tMid;
+                                else tLo = tMid;
+                            } else {
+                                break;
+                            }
+                        }
+                        vec2 finalUv;
+                        float finalZ;
+                        if (projectViewToUvDepth(viewOrigin + viewDir * tHi, finalUv, finalZ)) {
+                            hitUv = finalUv;
+                            hitT = tHi;
+                            hit = true;
+                        }
+                        break;
+                    }
+                }
+                t += baseStep;
+            } else {
+                --mip;
+            }
+        } else {
+            t += baseStep * stepScale;
+            mip = min(mip + 1, min(maxMip, 5));
+        }
+    }
+
+    if (!hit) {
+        imageStore(outSsr, px, vec4(0.0));
+        return;
+    }
+
+    // Smooth fade near screen borders, high roughness, and far ray travel.
+    vec2 border = smoothstep(vec2(0.0), vec2(0.08), hitUv) *
+                  smoothstep(vec2(0.0), vec2(0.08), vec2(1.0) - hitUv);
+    float edgeFade = border.x * border.y;
+    float roughFade = metallic > 0.5 ? 1.0 : smoothstep(kMaxSsrRoughness, 0.25, roughness);
+    float distFade = smoothstep(kMaxRayDist, kMaxRayDist * 0.5, hitT);
+    float confidence = clamp(edgeFade * roughFade * distFade, 0.0, 1.0);
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+    vec3 reflRad = textureLod(directLightTex, hitUv, 0.0).rgb;
+    float lum = dot(reflRad, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > 16.0) reflRad *= 16.0 / lum;
+
+    imageStore(outSsr, px, vec4(reflRad * F * confidence, confidence));
+}

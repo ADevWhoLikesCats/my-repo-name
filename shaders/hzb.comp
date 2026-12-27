@@ -1,0 +1,71 @@
+#version 450
+// Hierarchical Z-Buffer (HZB) builder.
+//
+// Stores conservative minimum positive linear view-space depth at each mip
+// level in an R32_SFLOAT pyramid:
+//   - pass 0: copies gWorldPosDepth.a (linear view depth) into mip 0
+//   - pass 1: conservative 2x2 (plus extra border texels for odd dims) min
+//             reduction from srcMip into dstMip.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D gWorldPosDepth;
+layout(set = 0, binding = 1, r32f) uniform readonly image2D inHzb;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D outHzb;
+
+layout(push_constant) uniform HzbPush {
+    uint srcWidth;
+    uint srcHeight;
+    uint dstWidth;
+    uint dstHeight;
+    uint pass;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+const float kFarDepth = 1e6;
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (dst.x >= int(pc.dstWidth) || dst.y >= int(pc.dstHeight)) return;
+
+    if (pc.pass == 0u) {
+        ivec2 maxSrc = ivec2(int(pc.srcWidth) - 1, int(pc.srcHeight) - 1);
+        ivec2 sc = clamp(dst, ivec2(0), maxSrc);
+        float d = texelFetch(gWorldPosDepth, sc, 0).w;
+        if (d <= 0.0 || isnan(d) || isinf(d)) d = kFarDepth;
+        imageStore(outHzb, dst, vec4(d, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 base = dst * 2;
+    ivec2 maxSrc = ivec2(int(pc.srcWidth) - 1, int(pc.srcHeight) - 1);
+
+    float d00 = imageLoad(inHzb, clamp(base + ivec2(0, 0), ivec2(0), maxSrc)).r;
+    float d10 = imageLoad(inHzb, clamp(base + ivec2(1, 0), ivec2(0), maxSrc)).r;
+    float d01 = imageLoad(inHzb, clamp(base + ivec2(0, 1), ivec2(0), maxSrc)).r;
+    float d11 = imageLoad(inHzb, clamp(base + ivec2(1, 1), ivec2(0), maxSrc)).r;
+    float m = min(min(d00, d10), min(d01, d11));
+
+    // Conservative extra column/row when parent mip dimensions are odd so no
+    // foreground occluder is ever skipped during HZB traversal.
+    bool oddW = (pc.srcWidth & 1u) != 0u;
+    bool oddH = (pc.srcHeight & 1u) != 0u;
+    if (oddW && dst.x == int(pc.dstWidth) - 1) {
+        float d20 = imageLoad(inHzb, clamp(base + ivec2(2, 0), ivec2(0), maxSrc)).r;
+        float d21 = imageLoad(inHzb, clamp(base + ivec2(2, 1), ivec2(0), maxSrc)).r;
+        m = min(m, min(d20, d21));
+    }
+    if (oddH && dst.y == int(pc.dstHeight) - 1) {
+        float d02 = imageLoad(inHzb, clamp(base + ivec2(0, 2), ivec2(0), maxSrc)).r;
+        float d12 = imageLoad(inHzb, clamp(base + ivec2(1, 2), ivec2(0), maxSrc)).r;
+        m = min(m, min(d02, d12));
+    }
+    if (oddW && oddH && dst.x == int(pc.dstWidth) - 1 && dst.y == int(pc.dstHeight) - 1) {
+        float d22 = imageLoad(inHzb, clamp(base + ivec2(2, 2), ivec2(0), maxSrc)).r;
+        m = min(m, d22);
+    }
+
+    imageStore(outHzb, dst, vec4(m, 0.0, 0.0, 0.0));
+}
