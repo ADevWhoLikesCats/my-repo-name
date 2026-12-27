@@ -69,5 +69,6 @@ set(CMAKE_MAKEFILE_PRODUCTS
 # Dependency information for all targets:
 set(CMAKE_DEPEND_INFO_FILES
   "CMakeFiles/shaders.dir/DependInfo.cmake"
+  "CMakeFiles/vkplatform.dir/DependInfo.cmake"
   "CMakeFiles/vulkan_pbr_cube.dir/DependInfo.cmake"
   )

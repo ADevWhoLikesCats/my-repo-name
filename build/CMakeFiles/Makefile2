@@ -64,11 +64,13 @@ CMAKE_BINARY_DIR = /home/hrishikesh/vkengine/build
 
 # The main recursive "all" target.
 all: CMakeFiles/shaders.dir/all
+all: CMakeFiles/vkplatform.dir/all
 all: CMakeFiles/vulkan_pbr_cube.dir/all
 .PHONY : all
 
 # The main recursive "codegen" target.
 codegen: CMakeFiles/shaders.dir/codegen
+codegen: CMakeFiles/vkplatform.dir/codegen
 codegen: CMakeFiles/vulkan_pbr_cube.dir/codegen
 .PHONY : codegen
 
@@ -78,6 +80,7 @@ preinstall:
 
 # The main recursive "clean" target.
 clean: CMakeFiles/shaders.dir/clean
+clean: CMakeFiles/vkplatform.dir/clean
 clean: CMakeFiles/vulkan_pbr_cube.dir/clean
 .PHONY : clean
 
@@ -114,18 +117,51 @@ CMakeFiles/shaders.dir/clean:
 .PHONY : CMakeFiles/shaders.dir/clean
 
 #=============================================================================
+# Target rules for target CMakeFiles/vkplatform.dir
+
+# All Build rule for target.
+CMakeFiles/vkplatform.dir/all:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/depend
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/build
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/hrishikesh/vkengine/build/CMakeFiles --progress-num=13,14 "Built target vkplatform"
+.PHONY : CMakeFiles/vkplatform.dir/all
+
+# Build rule for subdir invocation for target.
+CMakeFiles/vkplatform.dir/rule: cmake_check_build_system
+	$(CMAKE_COMMAND) -E cmake_progress_start /home/hrishikesh/vkengine/build/CMakeFiles 2
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 CMakeFiles/vkplatform.dir/all
+	$(CMAKE_COMMAND) -E cmake_progress_start /home/hrishikesh/vkengine/build/CMakeFiles 0
+.PHONY : CMakeFiles/vkplatform.dir/rule
+
+# Convenience name for target.
+vkplatform: CMakeFiles/vkplatform.dir/rule
+.PHONY : vkplatform
+
+# codegen rule for target.
+CMakeFiles/vkplatform.dir/codegen:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/codegen
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/hrishikesh/vkengine/build/CMakeFiles --progress-num=13,14 "Finished codegen for target vkplatform"
+.PHONY : CMakeFiles/vkplatform.dir/codegen
+
+# clean rule for target.
+CMakeFiles/vkplatform.dir/clean:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/clean
+.PHONY : CMakeFiles/vkplatform.dir/clean
+
+#=============================================================================
 # Target rules for target CMakeFiles/vulkan_pbr_cube.dir
 
 # All Build rule for target.
 CMakeFiles/vulkan_pbr_cube.dir/all: CMakeFiles/shaders.dir/all
+CMakeFiles/vulkan_pbr_cube.dir/all: CMakeFiles/vkplatform.dir/all
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/vulkan_pbr_cube.dir/build.make CMakeFiles/vulkan_pbr_cube.dir/depend
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/vulkan_pbr_cube.dir/build.make CMakeFiles/vulkan_pbr_cube.dir/build
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/hrishikesh/vkengine/build/CMakeFiles --progress-num=13,14,15 "Built target vulkan_pbr_cube"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/hrishikesh/vkengine/build/CMakeFiles --progress-num=15,16,17 "Built target vulkan_pbr_cube"
 .PHONY : CMakeFiles/vulkan_pbr_cube.dir/all
 
 # Build rule for subdir invocation for target.
 CMakeFiles/vulkan_pbr_cube.dir/rule: cmake_check_build_system
-	$(CMAKE_COMMAND) -E cmake_progress_start /home/hrishikesh/vkengine/build/CMakeFiles 15
+	$(CMAKE_COMMAND) -E cmake_progress_start /home/hrishikesh/vkengine/build/CMakeFiles 17
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 CMakeFiles/vulkan_pbr_cube.dir/all
 	$(CMAKE_COMMAND) -E cmake_progress_start /home/hrishikesh/vkengine/build/CMakeFiles 0
 .PHONY : CMakeFiles/vulkan_pbr_cube.dir/rule
@@ -137,7 +173,7 @@ vulkan_pbr_cube: CMakeFiles/vulkan_pbr_cube.dir/rule
 # codegen rule for target.
 CMakeFiles/vulkan_pbr_cube.dir/codegen: CMakeFiles/shaders.dir/all
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/vulkan_pbr_cube.dir/build.make CMakeFiles/vulkan_pbr_cube.dir/codegen
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/hrishikesh/vkengine/build/CMakeFiles --progress-num=13,14,15 "Finished codegen for target vulkan_pbr_cube"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/hrishikesh/vkengine/build/CMakeFiles --progress-num=15,16,17 "Finished codegen for target vulkan_pbr_cube"
 .PHONY : CMakeFiles/vulkan_pbr_cube.dir/codegen
 
 # clean rule for target.

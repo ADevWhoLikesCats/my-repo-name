@@ -112,6 +112,7 @@ vulkan_pbr_cube: CMakeFiles/vulkan_pbr_cube.dir/src/main.cpp.o
 vulkan_pbr_cube: CMakeFiles/vulkan_pbr_cube.dir/src/gltf_loader.cpp.o
 vulkan_pbr_cube: CMakeFiles/vulkan_pbr_cube.dir/build.make
 vulkan_pbr_cube: CMakeFiles/vulkan_pbr_cube.dir/compiler_depend.ts
+vulkan_pbr_cube: libvkplatform.a
 vulkan_pbr_cube: /usr/lib/x86_64-linux-gnu/libvulkan.so
 vulkan_pbr_cube: /usr/lib/x86_64-linux-gnu/libglfw.so.3.4
 vulkan_pbr_cube: /usr/lib/x86_64-linux-gnu/libBulletSoftBody.so

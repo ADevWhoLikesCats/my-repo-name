@@ -4,6 +4,7 @@ vulkan_pbr_cube: \
   /usr/lib/gcc/x86_64-linux-gnu/15/crtbeginS.o \
   CMakeFiles/vulkan_pbr_cube.dir/src/main.cpp.o \
   CMakeFiles/vulkan_pbr_cube.dir/src/gltf_loader.cpp.o \
+  libvkplatform.a \
   /usr/lib/x86_64-linux-gnu/libvulkan.so \
   /usr/lib/x86_64-linux-gnu/libglfw.so.3.4 \
   /usr/lib/x86_64-linux-gnu/libBulletSoftBody.so \
@@ -47,6 +48,8 @@ vulkan_pbr_cube: \
 CMakeFiles/vulkan_pbr_cube.dir/src/main.cpp.o:
 
 CMakeFiles/vulkan_pbr_cube.dir/src/gltf_loader.cpp.o:
+
+libvkplatform.a:
 
 /usr/lib/x86_64-linux-gnu/libvulkan.so:
 

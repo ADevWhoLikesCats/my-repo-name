@@ -130,6 +130,19 @@ shaders/fast:
 .PHONY : shaders/fast
 
 #=============================================================================
+# Target rules for targets named vkplatform
+
+# Build rule for target.
+vkplatform: cmake_check_build_system
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 vkplatform
+.PHONY : vkplatform
+
+# fast build rule for target.
+vkplatform/fast:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/build
+.PHONY : vkplatform/fast
+
+#=============================================================================
 # Target rules for targets named vulkan_pbr_cube
 
 # Build rule for target.
@@ -190,6 +203,30 @@ src/main.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/vulkan_pbr_cube.dir/build.make CMakeFiles/vulkan_pbr_cube.dir/src/main.cpp.s
 .PHONY : src/main.cpp.s
 
+src/platform/glfw_platform.o: src/platform/glfw_platform.cpp.o
+.PHONY : src/platform/glfw_platform.o
+
+# target to build an object file
+src/platform/glfw_platform.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/src/platform/glfw_platform.cpp.o
+.PHONY : src/platform/glfw_platform.cpp.o
+
+src/platform/glfw_platform.i: src/platform/glfw_platform.cpp.i
+.PHONY : src/platform/glfw_platform.i
+
+# target to preprocess a source file
+src/platform/glfw_platform.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/src/platform/glfw_platform.cpp.i
+.PHONY : src/platform/glfw_platform.cpp.i
+
+src/platform/glfw_platform.s: src/platform/glfw_platform.cpp.s
+.PHONY : src/platform/glfw_platform.s
+
+# target to generate assembly for a file
+src/platform/glfw_platform.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/vkplatform.dir/build.make CMakeFiles/vkplatform.dir/src/platform/glfw_platform.cpp.s
+.PHONY : src/platform/glfw_platform.cpp.s
+
 # Help Target
 help:
 	@echo "The following are some of the valid targets for this Makefile:"
@@ -199,6 +236,7 @@ help:
 	@echo "... edit_cache"
 	@echo "... rebuild_cache"
 	@echo "... shaders"
+	@echo "... vkplatform"
 	@echo "... vulkan_pbr_cube"
 	@echo "... src/gltf_loader.o"
 	@echo "... src/gltf_loader.i"
@@ -206,6 +244,9 @@ help:
 	@echo "... src/main.o"
 	@echo "... src/main.i"
 	@echo "... src/main.s"
+	@echo "... src/platform/glfw_platform.o"
+	@echo "... src/platform/glfw_platform.i"
+	@echo "... src/platform/glfw_platform.s"
 .PHONY : help
 
 

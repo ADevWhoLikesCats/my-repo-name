@@ -84,6 +84,18 @@ foreach(SHADER IN LISTS SHADER_SOURCES)
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SHADER_BINARIES})
 
+# --- Platform abstraction library (window, input, Vulkan surface) -----------
+add_library(vkplatform STATIC
+    src/platform/glfw_platform.cpp
+)
+target_include_directories(vkplatform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(vkplatform PUBLIC Vulkan::Vulkan glfw)
+if(MSVC)
+    target_compile_options(vkplatform PRIVATE /W4)
+else()
+    target_compile_options(vkplatform PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # --- Application -------------------------------------------------------------
 option(VKENGINE_ENABLE_VALIDATION "Enable VK_LAYER_KHRONOS_validation" OFF)
 
@@ -95,8 +107,8 @@ add_executable(vulkan_pbr_cube
 add_dependencies(vulkan_pbr_cube shaders)
 
 target_link_libraries(vulkan_pbr_cube PRIVATE
+    vkplatform
     Vulkan::Vulkan
-    glfw
     glm::glm
     tinygltf
     PkgConfig::BULLET

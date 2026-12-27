@@ -326,7 +326,15 @@ vec3 tracePath(vec3 ro, vec3 dir, bool specularPath, uint startBounce) {
 
     for (uint bounce = startBounce; bounce < pc.maxBounces; ++bounce) {
         Hit hit = trace(ro, dir, INF);
-        if (hit.prim == INVALID_PRIM) break;
+        if (hit.prim == INVALID_PRIM) {
+            // Sky hit: keep the same gradient as the primary background so GI and
+            // reflection rays that miss geometry still carry the ambient energy.
+            // (A closed room never misses; this only matters for open scenes.)
+            float g = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+            radiance +=
+                throughput * mix(vec3(0.012, 0.013, 0.016), vec3(0.055, 0.060, 0.072), g);
+            break;
+        }
 
         Prim prim = prims[hit.prim];
         Material mat = materials[prim.meta.y];
@@ -396,15 +404,22 @@ vec3 tracePath(vec3 ro, vec3 dir, bool specularPath, uint startBounce) {
         bool isMirror = (metallic > 0.5 && roughness < 0.05);
 
         // Next-event estimation to the rectangular ceiling light.
-        if (!isMirror) {
+        // Skipped for smooth specular surfaces: uniform area sampling there has
+        // a tiny pdf against a tight BRDF lobe and just produces fireflies --
+        // the BSDF-sampled bounce below finds the light much better.
+        bool useNee = !isMirror && !(metallic > 0.5 && roughness < 0.3);
+        if (useNee) {
             vec3 lp = light.origin.xyz + light.edgeU.xyz * rnd() + light.edgeV.xyz * rnd();
             vec3 toL = lp - hitPos;
             float dist = length(toL);
             vec3 L = toL / max(dist, 1e-6);
             float NdotL = dot(N, L);
             float cosLight = abs(dot(light.normal.xyz, -L));
+            // The light quad is itself in the BVH: keep a distance-scaled margin
+            // so float32 rounding can't turn the shadow ray into a self-hit.
+            float shadowMax = dist - max(bias, dist * 0.001);
             if (NdotL > 0.0 && cosLight > 1e-4) {
-                if (trace(hitPos + Ng * bias, L, dist - bias).prim == INVALID_PRIM) {
+                if (trace(hitPos + Ng * bias, L, shadowMax).prim == INVALID_PRIM) {
                     float area = length(cross(light.edgeU.xyz, light.edgeV.xyz));
                     float pdfLight = (dist * dist) / max(area * cosLight, 1e-6);
                     vec3 brdf = evalPbrDirect(N, V, L, albedo, metallic, roughness, F0);
@@ -429,7 +444,8 @@ vec3 tracePath(vec3 ro, vec3 dir, bool specularPath, uint startBounce) {
             throughput *= f * max(dot(N, L), 0.0) / pdf;
             dir = L;
             ro = hitPos + Ng * bias + dir * (0.25 * bias);
-            specularPath = false;
+            // If NEE was skipped this path must count a light hit itself.
+            specularPath = !useNee;
         } else {
             dir = sampleCosineHemisphere(N);
             ro = hitPos + Ng * bias + dir * (0.25 * bias);
@@ -461,6 +477,15 @@ void main() {
 
     vec3 radiance = vec3(0.0);
     bool enableRtFallbacks = (pc.camUp.w > 0.5);
+    // The random ray-traced fallbacks are 1-sample-per-pixel Monte Carlo: while
+    // the camera or scene moves, accumulation restarts every frame, so they
+    // would show up as persistent grain. Fade them in with the accumulated
+    // sample count instead: motion uses the clean screen-space estimate (like
+    // the low preset), and once the view settles the RT terms refine in.
+    const float kRtWarmupSamples = 8.0;
+    float rtWeight =
+        enableRtFallbacks ? smoothstep(1.0, kRtWarmupSamples, float(pc.sampleIndex)) : 0.0;
+    bool traceRt = rtWeight > 0.001;
 
     if (emissiveHit.a < 0.5) {
         // Sky / background pixel: subtle vertical gradient (open baseplate arena).
@@ -492,7 +517,10 @@ void main() {
 
         // --- 1. Direct PBR lighting (screen-space contact shadows + off-screen RT shadow) ---
         vec3 directPbr = ssDirect;
-        if (enableRtFallbacks && shadowInfo.g < 0.99 && !isMirror) {
+        if (isMirror) {
+            directPbr = vec3(0.0);
+        } else if (traceRt && shadowInfo.g < 0.99 &&
+                   !(metallic > 0.5 && roughness < 0.3)) {
             vec3 lp = light.origin.xyz + light.edgeU.xyz * rnd() + light.edgeV.xyz * rnd();
             vec3 toL = lp - worldPos;
             float dist = length(toL);
@@ -500,22 +528,21 @@ void main() {
             float NdotL = dot(N, L);
             float cosLight = abs(dot(light.normal.xyz, -L));
             vec3 rtDirect = vec3(0.0);
+            float shadowMax = dist - max(bias, dist * 0.001);
             if (NdotL > 0.0 && cosLight > 1e-4) {
-                if (trace(worldPos + N * bias, L, dist - bias).prim == INVALID_PRIM) {
+                if (trace(worldPos + N * bias, L, shadowMax).prim == INVALID_PRIM) {
                     float area = length(cross(light.edgeU.xyz, light.edgeV.xyz));
                     float pdfLight = (dist * dist) / max(area * cosLight, 1e-6);
                     vec3 brdf = evalPbrDirect(N, V, L, albedo, metallic, roughness, F0);
                     rtDirect = brdf * light.emission.rgb / pdfLight;
                 }
             }
-            directPbr = mix(rtDirect, ssDirect, shadowInfo.g);
-        } else if (isMirror) {
-            directPbr = vec3(0.0);
+            directPbr = mix(ssDirect, mix(rtDirect, ssDirect, shadowInfo.g), rtWeight);
         }
 
         // --- 2. Indirect specular (SSR + optional off-screen LBVH reflection fallback) ---
         vec3 rtSpec = vec3(0.0);
-        if (enableRtFallbacks && ssr.a < 0.999) {
+        if (traceRt && ssr.a < 0.999) {
             if (isMirror) {
                 vec3 R = reflect(-V, N);
                 vec3 ro = worldPos + N * bias + R * (0.25 * bias);
@@ -534,27 +561,28 @@ void main() {
                 }
             }
         }
-        // When RT fallbacks are disabled, keep SSR result and fill misses with a cheap
-        // environment approximation (avoids black mirrors on basic hardware).
+        // Cheap environment approximation for SSR misses (avoids black mirrors on
+        // basic hardware and while the view is moving before the RT terms fade in).
         vec3 ssrFallback = Fview * vec3(0.18, 0.20, 0.24);
-        vec3 indirectSpec = enableRtFallbacks
-                                ? (ssr.rgb + (1.0 - ssr.a) * rtSpec)
-                                : mix(ssrFallback, ssr.rgb, clamp(ssr.a, 0.0, 1.0));
+        vec3 lowSpec = mix(ssrFallback, ssr.rgb, clamp(ssr.a, 0.0, 1.0));
+        vec3 rtSpecFull = ssr.rgb + (1.0 - ssr.a) * rtSpec;
+        vec3 indirectSpec = enableRtFallbacks ? mix(lowSpec, rtSpecFull, rtWeight) : lowSpec;
 
         // --- 3. Indirect diffuse (SSGI * GTAO + optional off-screen LBVH GI fallback) ---
         vec3 indirectDiffuse = vec3(0.0);
         if (!isMirror && metallic < 0.98) {
             vec3 ssDiffuse = kD * albedo * ssgi.rgb * mix(1.0, gtao.r, 0.5);
             vec3 rtDiffuse = vec3(0.0);
-            if (enableRtFallbacks && ssgi.a < 0.999) {
+            if (traceRt && ssgi.a < 0.999) {
                 vec3 bounceDir = sampleCosineHemisphere(N);
                 vec3 ro = worldPos + N * bias + bounceDir * (0.25 * bias);
                 rtDiffuse = kD * albedo * tracePath(ro, bounceDir, false, 1u);
             }
             vec3 ambientFallback = kD * albedo * vec3(0.10, 0.11, 0.13) * gtao.r;
-            indirectDiffuse = enableRtFallbacks
-                                  ? (ssgi.a * ssDiffuse + (1.0 - ssgi.a) * rtDiffuse)
-                                  : max(ssDiffuse, ambientFallback);
+            vec3 lowDiffuse = max(ssDiffuse, ambientFallback);
+            vec3 rtDiffuseFull = ssgi.a * ssDiffuse + (1.0 - ssgi.a) * rtDiffuse;
+            indirectDiffuse =
+                enableRtFallbacks ? mix(lowDiffuse, rtDiffuseFull, rtWeight) : lowDiffuse;
         }
 
         radiance = emissiveHit.rgb + directPbr + indirectDiffuse + indirectSpec;

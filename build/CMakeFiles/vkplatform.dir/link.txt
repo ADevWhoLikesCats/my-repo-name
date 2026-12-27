@@ -1,0 +1,2 @@
+/usr/bin/ar qc libvkplatform.a CMakeFiles/vkplatform.dir/src/platform/glfw_platform.cpp.o
+/usr/bin/ranlib libvkplatform.a

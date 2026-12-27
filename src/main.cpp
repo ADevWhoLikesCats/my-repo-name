@@ -13,9 +13,6 @@
 //   vulkan_pbr_cube --model file.gltf                 # glTF 2.0 in studio lighting
 //   vulkan_pbr_cube --capture <frames> <ppm>          # render frames, save PPM, exit
 
-#define GLFW_INCLUDE_VULKAN
-#include <GLFW/glfw3.h>
-
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -32,6 +29,7 @@
 #include <BulletDynamics/ConstraintSolver/btSequentialImpulseConstraintSolver.h>
 #include <LinearMath/btTransform.h>
 
+#include "platform/platform.hpp"
 #include "render_graph.hpp"
 #include "scene.hpp"
 
@@ -1212,7 +1210,7 @@ public:
         initVulkan();
         if (captureFrames > 0) {
             for (int i = 0; i < captureFrames; ++i) {
-                glfwPollEvents();
+                platform::pollEvents();
                 drawFrame();
             }
             vkDeviceWaitIdle(device_);
@@ -1255,7 +1253,7 @@ private:
     double orbitLastX_ = 0.0;
     double orbitLastY_ = 0.0;
 
-    GLFWwindow* window_ = nullptr;
+    std::unique_ptr<platform::Window> window_;
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT debugMessenger_ = VK_NULL_HANDLE;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -1431,26 +1429,21 @@ private:
     // Window / instance / device
     // -------------------------------------------------------------------------
     void initWindow() {
-        glfwInit();
-        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        window_ = glfwCreateWindow(static_cast<int>(settings_.width),
-                                  static_cast<int>(settings_.height),
-                                  "Vulkan LBVH Raytraced Box", nullptr, nullptr);
-        if (!window_) throw std::runtime_error("Failed to create GLFW window");
-        glfwSetWindowUserPointer(window_, this);
-        glfwSetFramebufferSizeCallback(window_, framebufferResizeCallback);
-        glfwSetScrollCallback(window_, scrollCallback);
-    }
+        if (!platform::init()) throw std::runtime_error("Failed to initialize platform");
+        platform::WindowDesc desc;
+        desc.width = static_cast<int>(settings_.width);
+        desc.height = static_cast<int>(settings_.height);
+        desc.title = "Vulkan LBVH Raytraced Box";
+        window_ = platform::createWindow(desc);
+        if (!window_) throw std::runtime_error("Failed to create window");
 
-    static void framebufferResizeCallback(GLFWwindow* window, int, int) {
-        auto* app = static_cast<VulkanRayTracer*>(glfwGetWindowUserPointer(window));
-        app->framebufferResized_ = true;
-    }
-
-    static void scrollCallback(GLFWwindow* window, double, double yoffset) {
-        auto* app = static_cast<VulkanRayTracer*>(glfwGetWindowUserPointer(window));
-        app->orbitDist_ = std::clamp(app->orbitDist_ * std::pow(0.9f, static_cast<float>(yoffset)),
-                                     1.5f, 400.0f);
+        platform::WindowCallbacks callbacks;
+        callbacks.onFramebufferResize = [this](int, int) { framebufferResized_ = true; };
+        callbacks.onScroll = [this](double yOffset) {
+            orbitDist_ = std::clamp(
+                orbitDist_ * std::pow(0.9f, static_cast<float>(yOffset)), 1.5f, 400.0f);
+        };
+        window_->setCallbacks(std::move(callbacks));
     }
 
     static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
@@ -1488,9 +1481,7 @@ private:
         appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
         appInfo.apiVersion = VK_API_VERSION_1_0;
 
-        uint32_t glfwExtensionCount = 0;
-        const char** glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
-        std::vector<const char*> extensions(glfwExtensions, glfwExtensions + glfwExtensionCount);
+        std::vector<const char*> extensions = window_->requiredInstanceExtensions();
         if (kEnableValidationLayers) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 
         VkInstanceCreateInfo info{};
@@ -1537,7 +1528,7 @@ private:
     }
 
     void createSurface() {
-        VK_CHECK(glfwCreateWindowSurface(instance_, window_, nullptr, &surface_));
+        VK_CHECK(window_->createVulkanSurface(instance_, &surface_));
     }
 
     QueueFamilyIndices findQueueFamilies(VkPhysicalDevice device) const {
@@ -1677,9 +1668,8 @@ private:
         if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
             return capabilities.currentExtent;
         }
-        int width = 0, height = 0;
-        glfwGetFramebufferSize(window_, &width, &height);
-        VkExtent2D extent{static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
+        const platform::FramebufferSize fb = window_->framebufferSize();
+        VkExtent2D extent{static_cast<uint32_t>(fb.width), static_cast<uint32_t>(fb.height)};
         extent.width = std::clamp(extent.width, capabilities.minImageExtent.width,
                                   capabilities.maxImageExtent.width);
         extent.height = std::clamp(extent.height, capabilities.minImageExtent.height,
@@ -3213,9 +3203,9 @@ private:
         }
         pivot.y = orbitPivotHeight_;
 
-        if (glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
-            double x = 0.0, y = 0.0;
-            glfwGetCursorPos(window_, &x, &y);
+        if (window_->mouseButtonDown(platform::MouseButton::Right)) {
+            const platform::CursorPosition cursor = window_->cursorPosition();
+            const double x = cursor.x, y = cursor.y;
             if (!orbitDragging_) {
                 orbitDragging_ = true;
                 orbitLastX_ = x;
@@ -3721,11 +3711,10 @@ private:
     }
 
     void recreateSwapChain() {
-        int width = 0, height = 0;
-        glfwGetFramebufferSize(window_, &width, &height);
-        while (width == 0 || height == 0) {
-            glfwGetFramebufferSize(window_, &width, &height);
-            glfwWaitEvents();
+        platform::FramebufferSize fb = window_->framebufferSize();
+        while (fb.width == 0 || fb.height == 0) {
+            platform::waitEvents();
+            fb = window_->framebufferSize();
         }
         vkDeviceWaitIdle(device_);
         cleanupSwapChain();
@@ -3743,11 +3732,11 @@ private:
 
     void mainLoop() {
         std::cout << "mainLoop start physics=" << physicsEnabled_ << std::endl;
-        lastFrameTime_ = glfwGetTime();
+        lastFrameTime_ = platform::timeSeconds();
         double lastPrint_ = 0.0;
-        while (!glfwWindowShouldClose(window_)) {
-            glfwPollEvents();
-            const double now = glfwGetTime();
+        while (!window_->shouldClose()) {
+            platform::pollEvents();
+            const double now = platform::timeSeconds();
             double frameTime = now - lastFrameTime_;
             lastFrameTime_ = now;
             frameTime = std::min(frameTime, 0.25);
@@ -3762,22 +3751,22 @@ private:
                 if (testThrottle) throttleTarget_ = std::stof(testThrottle);
                 if (testSteer) steerTarget_ = std::stof(testSteer);
                 if (!testThrottle) {
-                    if (glfwGetKey(window_, GLFW_KEY_W) == GLFW_PRESS ||
-                        glfwGetKey(window_, GLFW_KEY_UP) == GLFW_PRESS) {
+                    if (window_->keyDown(platform::Key::W) ||
+                        window_->keyDown(platform::Key::Up)) {
                         throttleTarget_ += 1.0f;
                     }
-                    if (glfwGetKey(window_, GLFW_KEY_S) == GLFW_PRESS ||
-                        glfwGetKey(window_, GLFW_KEY_DOWN) == GLFW_PRESS) {
+                    if (window_->keyDown(platform::Key::S) ||
+                        window_->keyDown(platform::Key::Down)) {
                         throttleTarget_ -= 1.0f;
                     }
                 }
                 if (!testSteer) {
-                    if (glfwGetKey(window_, GLFW_KEY_A) == GLFW_PRESS ||
-                        glfwGetKey(window_, GLFW_KEY_LEFT) == GLFW_PRESS) {
+                    if (window_->keyDown(platform::Key::A) ||
+                        window_->keyDown(platform::Key::Left)) {
                         steerTarget_ -= 1.0f;
                     }
-                    if (glfwGetKey(window_, GLFW_KEY_D) == GLFW_PRESS ||
-                        glfwGetKey(window_, GLFW_KEY_RIGHT) == GLFW_PRESS) {
+                    if (window_->keyDown(platform::Key::D) ||
+                        window_->keyDown(platform::Key::Right)) {
                         steerTarget_ += 1.0f;
                     }
                 }
@@ -4167,10 +4156,9 @@ private:
             instance_ = VK_NULL_HANDLE;
         }
         if (window_) {
-            glfwDestroyWindow(window_);
-            window_ = nullptr;
+            window_.reset();
         }
-        glfwTerminate();
+        platform::shutdown();
     }
 
     void initVulkan() {
