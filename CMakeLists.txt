@@ -125,3 +125,29 @@ if(MSVC)
 else()
     target_compile_options(vulkan_pbr_cube PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# --- Editor bridge shared library (C ABI used by the Rust/GPUI editor) -------
+add_library(vkengine_bridge SHARED
+    src/main.cpp
+    src/gltf_loader.cpp
+    ${SHADER_BINARIES}
+)
+add_dependencies(vkengine_bridge shaders)
+target_link_libraries(vkengine_bridge PRIVATE
+    vkplatform
+    Vulkan::Vulkan
+    glm::glm
+    tinygltf
+    PkgConfig::BULLET
+)
+target_compile_definitions(vkengine_bridge PRIVATE
+    VKENGINE_NO_MAIN
+    SHADER_BINARY_DIR="${SHADER_BINARY_DIR}"
+    ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    $<$<BOOL:${VKENGINE_ENABLE_VALIDATION}>:VKENGINE_ENABLE_VALIDATION>
+)
+if(MSVC)
+    target_compile_options(vkengine_bridge PRIVATE /W4)
+else()
+    target_compile_options(vkengine_bridge PRIVATE -Wall -Wextra -Wpedantic)
+endif()

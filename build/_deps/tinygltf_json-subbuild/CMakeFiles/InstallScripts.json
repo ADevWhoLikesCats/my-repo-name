@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/hrishikesh/vkengine/build/_deps/tinygltf_json-subbuild/cmake_install.cmake"
-	],
-	"Parallel" : false
-}

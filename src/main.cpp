@@ -29,6 +29,8 @@
 #include <BulletDynamics/ConstraintSolver/btSequentialImpulseConstraintSolver.h>
 #include <LinearMath/btTransform.h>
 
+#include <dlfcn.h>
+
 #include "platform/platform.hpp"
 #include "render_graph.hpp"
 #include "scene.hpp"
@@ -272,7 +274,8 @@ struct LbvhBuilder {
 enum class SceneKind {
     Cornell,     // original Cornell box + three spheres
     CornellCar,  // Cornell box with assets/car.glb fitted inside (default)
-    GltfStudio   // --model <file.gltf|glb> in a studio light setup
+    GltfStudio,  // --model <file.gltf|glb> in a studio light setup
+    Script       // editor/Lua scene: floor + pool of script-driven cube slots
 };
 
 SceneData buildScene(SceneKind kind, const std::string& modelPath) {
@@ -329,12 +332,41 @@ SceneData buildScene(SceneKind kind, const std::string& modelPath) {
         prims.push_back(p);
     };
 
-    const glm::vec3 lightRadiance(17.0f, 15.5f, 13.0f);
+    const glm::vec3 lightRadiance = kind == SceneKind::Script ? glm::vec3(6.5f, 6.0f, 5.4f)
+                                                             : glm::vec3(17.0f, 15.5f, 13.0f);
     glm::vec3 lightCenter(0.0f, 3.97f, kind == SceneKind::CornellCar ? 0.0f : -1.0f);
     glm::vec3 lightHalfU(kind == SceneKind::CornellCar ? 1.1f : 0.8f, 0.0f, 0.0f);
     glm::vec3 lightHalfV(0.0f, 0.0f, kind == SceneKind::CornellCar ? 2.2f : 1.2f);
 
-    if (kind != SceneKind::GltfStudio) {
+    if (kind == SceneKind::Script) {
+        // Default "new project" scene: floor + 16 cube slots driven by Lua /
+        // the editor (transforms are rebuilt each frame in bridgeRebuild()).
+        const uint32_t scriptFloor = addMaterial({0.30f, 0.31f, 0.34f}, {0, 0, 0}, 0.0f, 0.85f);
+        addObject("floor", [&]() {
+            addQuad({0.0f, 0.0f, 0.0f}, {12.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 12.0f}, scriptFloor);
+        });
+        const glm::vec3 palette[4] = {{0.90f, 0.48f, 0.08f}, {0.15f, 0.45f, 0.85f},
+                                      {0.20f, 0.65f, 0.30f}, {0.70f, 0.25f, 0.60f}};
+        for (int slot = 0; slot < 16; ++slot) {
+            const uint32_t mat = addMaterial(palette[slot % 4], {0, 0, 0}, 0.25f, 0.35f);
+            const std::string name = "box_" + std::to_string(slot);
+            addObject(name, [&]() {
+                const float h = 0.5f;
+                const glm::vec3 X(h, 0, 0), Y(0, h, 0), Z(0, 0, h);
+                addQuad( Y,  Z,  X, mat); // +Y
+                addQuad(-Y,  X,  Z, mat); // -Y
+                addQuad( X,  Y,  Z, mat); // +X
+                addQuad(-X,  Z,  Y, mat); // -X
+                addQuad( Z,  X,  Y, mat); // +Z
+                addQuad(-Z,  Y,  X, mat); // -Z
+            });
+        }
+        lightCenter = glm::vec3(-2.2f, 3.2f, 1.8f);
+        lightHalfU = glm::vec3(1.5f, 0.0f, 0.0f);
+        lightHalfV = glm::vec3(0.0f, 0.0f, 1.5f);
+        scene.camPos = glm::vec3(3.4f, 2.7f, 4.8f);
+        scene.camTarget = glm::vec3(0.0f, 0.75f, 0.0f);
+    } else if (kind != SceneKind::GltfStudio) {
         const uint32_t matFloor = addMaterial({0.72f, 0.70f, 0.66f}, {0, 0, 0}, 0.0f, 1.0f);
         const uint32_t matCeil = addMaterial({0.78f, 0.78f, 0.78f}, {0, 0, 0}, 0.0f, 1.0f);
         const uint32_t matWhite = addMaterial({0.75f, 0.75f, 0.72f}, {0, 0, 0}, 0.0f, 1.0f);
@@ -1191,6 +1223,76 @@ std::vector<char> readFile(const std::string& filename) {
 
 } // namespace
 
+// --- Embedded Lua (loaded at runtime with dlopen; no dev headers needed) ----
+struct lua_State;
+typedef int (*lua_CFunction)(lua_State*);
+
+struct BridgeLuaApi {
+    lua_State* (*newstate)();
+    void (*openlibs)(lua_State*);
+    int (*loadbufferx)(lua_State*, const char*, size_t, const char*, const char*);
+    int (*pcallk)(lua_State*, int, int, int, long long, void*);
+    void (*setglobal)(lua_State*, const char*);
+    int (*getglobal)(lua_State*, const char*);
+    void (*createtable)(lua_State*, int, int);
+    void (*setfield)(lua_State*, int, const char*);
+    void (*pushcclosure)(lua_State*, lua_CFunction, int);
+    void (*pushnumber)(lua_State*, double);
+    void (*pushstring)(lua_State*, const char*);
+    double (*tonumberx)(lua_State*, int, int*);
+    int (*type)(lua_State*, int);
+    const char* (*tolstring)(lua_State*, int, size_t*);
+    void (*settop)(lua_State*, int);
+    void (*close)(lua_State*);
+};
+static BridgeLuaApi g_lua{};
+static bool g_luaTried = false;
+static constexpr int kLuaRegistryIndex = -1001000;
+static inline int luaUpvalue(int i) { return kLuaRegistryIndex - i; }
+static constexpr int kLuaTFunction = 6;
+
+static bool ensureLua() {
+    if (g_luaTried) return g_lua.newstate != nullptr;
+    g_luaTried = true;
+    void* lib = dlopen("liblua5.4.so.0", RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) lib = dlopen("liblua5.3.so.0", RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) return false;
+    auto sym = [&](const char* name) { return dlsym(lib, name); };
+    g_lua.newstate = reinterpret_cast<decltype(g_lua.newstate)>(sym("luaL_newstate"));
+    g_lua.openlibs = reinterpret_cast<decltype(g_lua.openlibs)>(sym("luaL_openlibs"));
+    g_lua.loadbufferx = reinterpret_cast<decltype(g_lua.loadbufferx)>(sym("luaL_loadbufferx"));
+    g_lua.pcallk = reinterpret_cast<decltype(g_lua.pcallk)>(sym("lua_pcallk"));
+    g_lua.setglobal = reinterpret_cast<decltype(g_lua.setglobal)>(sym("lua_setglobal"));
+    g_lua.getglobal = reinterpret_cast<decltype(g_lua.getglobal)>(sym("lua_getglobal"));
+    g_lua.createtable = reinterpret_cast<decltype(g_lua.createtable)>(sym("lua_createtable"));
+    g_lua.setfield = reinterpret_cast<decltype(g_lua.setfield)>(sym("lua_setfield"));
+    g_lua.pushcclosure = reinterpret_cast<decltype(g_lua.pushcclosure)>(sym("lua_pushcclosure"));
+    g_lua.pushnumber = reinterpret_cast<decltype(g_lua.pushnumber)>(sym("lua_pushnumber"));
+    g_lua.pushstring = reinterpret_cast<decltype(g_lua.pushstring)>(sym("lua_pushstring"));
+    g_lua.tonumberx = reinterpret_cast<decltype(g_lua.tonumberx)>(sym("lua_tonumberx"));
+    g_lua.type = reinterpret_cast<decltype(g_lua.type)>(sym("lua_type"));
+    g_lua.tolstring = reinterpret_cast<decltype(g_lua.tolstring)>(sym("lua_tolstring"));
+    g_lua.settop = reinterpret_cast<decltype(g_lua.settop)>(sym("lua_settop"));
+    g_lua.close = reinterpret_cast<decltype(g_lua.close)>(sym("lua_close"));
+    if (!g_lua.newstate || !g_lua.openlibs || !g_lua.loadbufferx || !g_lua.pcallk ||
+        !g_lua.setglobal || !g_lua.getglobal || !g_lua.createtable || !g_lua.setfield ||
+        !g_lua.pushcclosure || !g_lua.pushnumber || !g_lua.pushstring || !g_lua.tonumberx ||
+        !g_lua.type || !g_lua.tolstring || !g_lua.settop || !g_lua.close) {
+        g_lua = BridgeLuaApi{};
+        return false;
+    }
+    return true;
+}
+
+class VulkanRayTracer;
+static VulkanRayTracer* g_bridgeApp = nullptr;
+static int bridge_lua_rotate(lua_State* L);
+static int bridge_lua_set_rotation(lua_State* L);
+static int bridge_lua_get_rotation(lua_State* L);
+static int bridge_lua_set_position(lua_State* L);
+static int bridge_lua_get_position(lua_State* L);
+static int bridge_lua_create_cube(lua_State* L);
+
 class VulkanRayTracer {
 public:
     VulkanRayTracer() = default;
@@ -1219,6 +1321,385 @@ public:
             mainLoop();
         }
     }
+
+    // ---- Editor bridge -----------------------------------------------------
+    // Used by the C ABI at the bottom of this file (compiled into
+    // libvkengine_bridge.so). Renders in-process and reads frames back as BGRA.
+    void bridgeInit(Quality quality) {
+        sceneKind_ = SceneKind::Script;
+        quality_ = quality;
+        settings_ = qualitySettings(quality);
+        captureMode_ = false;
+        initWindow();
+        window_->hide(); // engine renders off-screen; the editor shows the frames
+        initVulkan();
+        bridgeFinalizeScene();
+    }
+
+    // ---- Mesh creation + Lua scripting (Unity-style lifecycle) -------------
+    // Objects are slots of the script scene. Each attached script is a Lua
+    // state whose globals are the usual Unity callbacks:
+    //   function Start()  ... end        -- once, on attach
+    //   function Update(dt) ... end      -- every frame, dt in seconds
+    // `this` exposes the object's transform (rotate/set_rotation/set_position),
+    // `scene.create_cube(x, y, z, size)` spawns another mesh.
+    int bridgeAddMesh(const char* name, float sx, float sy, float sz, float x, float y,
+                      float z) {
+        for (int slot = 0; slot < kBridgeSlots; ++slot) {
+            if (bridgeSlotObject_[slot] < 0 || bridgeSlotActive_[slot]) continue;
+            bridgeSlotActive_[slot] = true;
+            bridgeNames_[slot] = (name && *name) ? name : "Cube";
+            bridgePos_[slot] = glm::vec3(x, y, z);
+            bridgeRot_[slot] = glm::vec3(0.0f);
+            bridgeScale_[slot] = glm::vec3(sx, sy, sz);
+            bridgeRebuild();
+            return slot;
+        }
+        bridgeError_ = "no free mesh slots";
+        return -1;
+    }
+
+    void bridgeResetScene() {
+        for (int slot = 0; slot < kBridgeSlots; ++slot) {
+            bridgeDestroyScript(slot);
+            bridgeSlotActive_[slot] = false;
+            bridgeScale_[slot] = glm::vec3(0.0f);
+        }
+        bridgeRebuild();
+    }
+
+    bool bridgeAttachScript(int slot, const char* src) {
+        if (slot < 0 || slot >= kBridgeSlots || !bridgeSlotActive_[slot]) {
+            bridgeError_ = "invalid object id";
+            return false;
+        }
+        if (!ensureLua()) {
+            bridgeError_ = "Lua runtime not found (liblua5.4.so.0)";
+            return false;
+        }
+        bridgeDestroyScript(slot);
+        lua_State* L = g_lua.newstate();
+        g_lua.openlibs(L);
+        g_lua.createtable(L, 0, 8);
+        auto setfn = [&](const char* fname, lua_CFunction fn) {
+            g_lua.pushnumber(L, static_cast<double>(slot));
+            g_lua.pushcclosure(L, fn, 1);
+            g_lua.setfield(L, -2, fname);
+        };
+        setfn("rotate", bridge_lua_rotate);
+        setfn("set_rotation", bridge_lua_set_rotation);
+        setfn("get_rotation", bridge_lua_get_rotation);
+        setfn("set_position", bridge_lua_set_position);
+        setfn("get_position", bridge_lua_get_position);
+        g_lua.pushstring(L, bridgeNames_[slot].c_str());
+        g_lua.setfield(L, -2, "name");
+        g_lua.setglobal(L, "this");
+        g_lua.createtable(L, 0, 4);
+        setfn("create_cube", bridge_lua_create_cube);
+        g_lua.setglobal(L, "scene");
+        if (g_lua.loadbufferx(L, src, std::strlen(src), "script.lua", "t") != 0) {
+            const char* msg = g_lua.tolstring(L, -1, nullptr);
+            bridgeError_ = msg ? msg : "Lua syntax error";
+            g_lua.close(L);
+            return false;
+        }
+        auto fail = [&](const char* fallback) {
+            const char* msg = g_lua.tolstring(L, -1, nullptr);
+            bridgeError_ = msg ? msg : fallback;
+            g_lua.close(L);
+            return false;
+        };
+        if (g_lua.pcallk(L, 0, 0, 0, 0, nullptr) != 0) return fail("Lua runtime error");
+        g_lua.getglobal(L, "Start");
+        if (g_lua.type(L, -1) == kLuaTFunction &&
+            g_lua.pcallk(L, 0, 0, 0, 0, nullptr) != 0) {
+            return fail("Start() error");
+        }
+        g_lua.settop(L, 0);
+        bridgeLua_[slot] = L;
+        bridgeError_.clear();
+        return true;
+    }
+
+    const char* bridgeLastError() const { return bridgeError_.c_str(); }
+
+    // Move the key area light (editor light gizmo). Updates both the shading
+    // light (NEE buffer) and the visible light quad mesh.
+    void bridgeSetLight(float x, float y, float z) {
+        const glm::vec3 newPos(x, y, z);
+        const glm::vec3 half(1.5f, 0.0f, 0.0f);
+        const glm::vec3 halfV(0.0f, 0.0f, 1.5f);
+        scene_.light.origin = glm::vec4(newPos - half - halfV, 1.0f);
+        scene_.light.edgeU = glm::vec4(2.0f * half, 0.0f);
+        scene_.light.edgeV = glm::vec4(2.0f * halfV, 0.0f);
+        scene_.light.normal =
+            glm::vec4(glm::normalize(glm::cross(2.0f * half, 2.0f * halfV)), 0.0f);
+        scene_.light.emission = glm::vec4(6.5f, 6.0f, 5.4f, 1.0f);
+        updateHostBuffer(lightBufferMemory_, std::vector<GpuLight>{scene_.light});
+        bridgeLightOffset_ += newPos - bridgeLightPos_;
+        bridgeLightPos_ = newPos;
+        bridgeDirty_ = true;
+    }
+
+    void bridgeRotateSlot(int slot, float rx, float ry, float rz) {
+        if (slot < 0 || slot >= kBridgeSlots || !bridgeSlotActive_[slot]) return;
+        bridgeRot_[slot] += glm::vec3(rx, ry, rz);
+        bridgeDirty_ = true;
+    }
+    void bridgeSetRotationSlot(int slot, float rx, float ry, float rz) {
+        if (slot < 0 || slot >= kBridgeSlots || !bridgeSlotActive_[slot]) return;
+        bridgeRot_[slot] = glm::vec3(rx, ry, rz);
+        bridgeDirty_ = true;
+    }
+    glm::vec3 bridgeGetRotationSlot(int slot) const {
+        if (slot < 0 || slot >= kBridgeSlots) return glm::vec3(0.0f);
+        return bridgeRot_[slot];
+    }
+    void bridgeSetPositionSlot(int slot, float x, float y, float z) {
+        if (slot < 0 || slot >= kBridgeSlots || !bridgeSlotActive_[slot]) return;
+        bridgePos_[slot] = glm::vec3(x, y, z);
+        bridgeDirty_ = true;
+    }
+    glm::vec3 bridgeGetPositionSlot(int slot) const {
+        if (slot < 0 || slot >= kBridgeSlots) return glm::vec3(0.0f);
+        return bridgePos_[slot];
+    }
+
+    const uint8_t* bridgeStep(float dt, float throttleTarget, float steerTarget,
+                              float orbitYawDelta, float orbitPitchDelta,
+                              float orbitDistScale, int* outW, int* outH) {
+        dt = std::clamp(dt, 1.0f / 240.0f, 0.1f);
+        g_bridgeApp = this;
+        bridgeRunScripts(dt);
+        if (bridgeDirty_) {
+            bridgeRebuild();
+            bridgeDirty_ = false;
+        }
+        if (physicsEnabled_) {
+            const float throttleSmoothing = 1.0f - std::exp(-dt / 0.20f);
+            const float steerSmoothing = 1.0f - std::exp(-dt / 0.12f);
+            throttle_ += (std::clamp(throttleTarget, -1.0f, 1.0f) - throttle_) * throttleSmoothing;
+            steer_ += (std::clamp(steerTarget, -1.0f, 1.0f) - steer_) * steerSmoothing;
+            constexpr float kDt = 1.0f / 120.0f;
+            physicsAccumulator_ += dt;
+            int steps = 0;
+            while (physicsAccumulator_ >= kDt && steps < 8) {
+                physics_.step(kDt, throttle_, steer_);
+                physicsAccumulator_ -= kDt;
+                ++steps;
+            }
+            if (steps == 8) physicsAccumulator_ = 0.0f;
+        }
+        orbitYaw_ -= orbitYawDelta * 0.005f;
+        orbitPitch_ = std::clamp(orbitPitch_ - orbitPitchDelta * 0.005f, -0.15f, 1.45f);
+        orbitDist_ = std::clamp(orbitDist_ * orbitDistScale, 1.5f, 400.0f);
+        updateCamera();
+        platform::pollEvents();
+        drawFrame();
+        captureFrameBgra(outW, outH);
+        return frameBgra_.data();
+    }
+
+private:
+    static constexpr int kBridgeSlots = 16;
+
+    void bridgeFinalizeScene() {
+        g_bridgeApp = this;
+        bridgeSlotObject_.fill(-1);
+        bridgeSlotActive_.fill(false);
+        bridgePos_.fill(glm::vec3(0.0f));
+        bridgeRot_.fill(glm::vec3(0.0f));
+        bridgeScale_.fill(glm::vec3(0.0f));
+        bridgeLua_.fill(nullptr);
+        for (int slot = 0; slot < kBridgeSlots; ++slot) {
+            const std::string want = "box_" + std::to_string(slot);
+            for (size_t i = 0; i < scene_.objects.size(); ++i) {
+                if (scene_.objects[i].name == want) {
+                    bridgeSlotObject_[slot] = static_cast<int>(i);
+                    break;
+                }
+            }
+            bridgeNames_[slot] = "Cube";
+        }
+        bridgeLightObj_ = -1;
+        bridgeLightOffset_ = glm::vec3(0.0f);
+        bridgeLightPos_ = glm::vec3(-2.2f, 3.2f, 1.8f);
+        for (size_t i = 0; i < scene_.objects.size(); ++i) {
+            if (scene_.objects[i].name == "ceiling_light") {
+                bridgeLightObj_ = static_cast<int>(i);
+                break;
+            }
+        }
+        bridgeRebuild();
+    }
+
+    void bridgeDestroyScript(int slot) {
+        if (bridgeLua_[slot]) {
+            g_lua.close(bridgeLua_[slot]);
+            bridgeLua_[slot] = nullptr;
+        }
+    }
+
+    void bridgeRunScripts(float dt) {
+        if (!g_lua.newstate) return;
+        for (int slot = 0; slot < kBridgeSlots; ++slot) {
+            lua_State* L = bridgeLua_[slot];
+            if (!L) continue;
+            g_lua.getglobal(L, "Update");
+            if (g_lua.type(L, -1) != kLuaTFunction) {
+                g_lua.settop(L, 0);
+                continue;
+            }
+            g_lua.pushnumber(L, static_cast<double>(dt));
+            if (g_lua.pcallk(L, 1, 0, 0, 0, nullptr) != 0) {
+                const char* msg = g_lua.tolstring(L, -1, nullptr);
+                bridgeError_ = msg ? msg : "Update() error";
+                g_lua.settop(L, 0);
+            }
+        }
+    }
+
+    // Rebuild the script scene from the current slot transforms.
+    void bridgeRebuild() {
+        auto rendered = sceneLocalPrims_;
+        for (int slot = 0; slot < kBridgeSlots; ++slot) {
+            const int objIdx = bridgeSlotObject_[slot];
+            if (objIdx < 0) continue;
+            const ObjectRange& range = scene_.objects[objIdx];
+            glm::mat4 m(1.0f);
+            if (bridgeSlotActive_[slot]) {
+                const glm::vec3& p = bridgePos_[slot];
+                const glm::vec3& r = bridgeRot_[slot];
+                const glm::vec3& sc = bridgeScale_[slot];
+                glm::mat4 R = glm::rotate(glm::mat4(1.0f), r.y, glm::vec3(0.0f, 1.0f, 0.0f));
+                R = glm::rotate(R, r.x, glm::vec3(1.0f, 0.0f, 0.0f));
+                R = glm::rotate(R, r.z, glm::vec3(0.0f, 0.0f, 1.0f));
+                m = glm::translate(glm::mat4(1.0f), p) * R * glm::scale(glm::mat4(1.0f), sc);
+            } else {
+                m = glm::scale(glm::mat4(1.0f), glm::vec3(0.0f));
+            }
+            for (uint32_t i = 0; i < range.primCount; ++i) {
+                const uint32_t idx = range.firstPrim + i;
+                rendered[idx] = transformPrimitive(sceneLocalPrims_[idx], m);
+            }
+        }
+        if (bridgeLightObj_ >= 0 && glm::length(bridgeLightOffset_) > 1e-6f) {
+            const ObjectRange& range = scene_.objects[bridgeLightObj_];
+            const glm::mat4 lm = glm::translate(glm::mat4(1.0f), bridgeLightOffset_);
+            for (uint32_t i = 0; i < range.primCount; ++i) {
+                const uint32_t idx = range.firstPrim + i;
+                rendered[idx] = transformPrimitive(sceneLocalPrims_[idx], lm);
+            }
+        }
+        std::vector<BvhNode> nodes;
+        rebuildPrimitivesAndLbvh(rendered, scene_.objects, nodes);
+        scene_.primitives = std::move(rendered);
+        scene_.nodes = std::move(nodes);
+        updateHostBuffer(nodeBufferMemory_, scene_.nodes);
+        updateHostBuffer(primBufferMemory_, scene_.primitives);
+        const std::vector<GbufferVertex> gbufVerts = buildGbufferVertices(scene_.primitives);
+        gbufferVertexCount_ = static_cast<uint32_t>(gbufVerts.size());
+        updateHostBuffer(gbufferVertexMemory_, gbufVerts);
+        sampleIndex_ = 0;
+    }
+
+    int bridgeLightObj_ = -1;
+    glm::vec3 bridgeLightPos_{-2.2f, 3.2f, 1.8f};
+    glm::vec3 bridgeLightOffset_{0.0f};
+    std::array<int, kBridgeSlots> bridgeSlotObject_{};
+    std::array<bool, kBridgeSlots> bridgeSlotActive_{};
+    std::array<glm::vec3, kBridgeSlots> bridgePos_{};
+    std::array<glm::vec3, kBridgeSlots> bridgeRot_{};
+    std::array<glm::vec3, kBridgeSlots> bridgeScale_{};
+    std::array<std::string, kBridgeSlots> bridgeNames_{};
+    std::array<lua_State*, kBridgeSlots> bridgeLua_{};
+    bool bridgeDirty_ = false;
+    std::string bridgeError_;
+
+    // Read outImage_ back to CPU and tone-map to BGRA8 for the editor viewport.
+    void captureFrameBgra(int* outW, int* outH) {
+        const uint32_t w = swapChainExtent_.width;
+        const uint32_t h = swapChainExtent_.height;
+        const VkDeviceSize size = static_cast<VkDeviceSize>(w) * h * 4 * sizeof(uint16_t);
+        vkDeviceWaitIdle(device_);
+
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                     staging, stagingMemory);
+
+        VkCommandBufferAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocInfo.commandPool = commandPool_;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateCommandBuffers(device_, &allocInfo, &cmd));
+        VkCommandBufferBeginInfo beginInfo{};
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
+
+        VkImageMemoryBarrier toTransfer{};
+        toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        toTransfer.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransfer.image = outImage_;
+        toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        toTransfer.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &toTransfer);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {w, h, 1};
+        vkCmdCopyImageToBuffer(cmd, outImage_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging,
+                               1, &region);
+        VK_CHECK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        VK_CHECK(vkQueueSubmit(graphicsQueue_, 1, &submit, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(graphicsQueue_));
+        vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+
+        void* data = nullptr;
+        VK_CHECK(vkMapMemory(device_, stagingMemory, 0, size, 0, &data));
+        const uint16_t* src = static_cast<const uint16_t*>(data);
+        frameBgra_.resize(static_cast<size_t>(w) * h * 4);
+        auto toSrgb = [](float v) {
+            return v <= 0.0031308f ? v * 12.92f
+                                   : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        };
+        for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+            glm::vec3 c(halfToFloat(src[i * 4 + 0]), halfToFloat(src[i * 4 + 1]),
+                        halfToFloat(src[i * 4 + 2]));
+            c *= 1.1f;
+            const float a = 2.51f, b = 0.03f, cc = 2.43f, d = 0.59f, e = 0.14f;
+            c = glm::clamp((c * (a * c + b)) / (c * (cc * c + d) + e), 0.0f, 1.0f);
+            const uint8_t r = static_cast<uint8_t>(glm::clamp(toSrgb(c[0]), 0.0f, 1.0f) * 255.0f + 0.5f);
+            const uint8_t g = static_cast<uint8_t>(glm::clamp(toSrgb(c[1]), 0.0f, 1.0f) * 255.0f + 0.5f);
+            const uint8_t bch = static_cast<uint8_t>(glm::clamp(toSrgb(c[2]), 0.0f, 1.0f) * 255.0f + 0.5f);
+            // RenderImage expects BGRA.
+            frameBgra_[i * 4 + 0] = bch;
+            frameBgra_[i * 4 + 1] = g;
+            frameBgra_[i * 4 + 2] = r;
+            frameBgra_[i * 4 + 3] = 255;
+        }
+        vkUnmapMemory(device_, stagingMemory);
+        vkDestroyBuffer(device_, staging, nullptr);
+        vkFreeMemory(device_, stagingMemory, nullptr);
+        if (outW) *outW = static_cast<int>(w);
+        if (outH) *outH = static_cast<int>(h);
+    }
+
+    std::vector<uint8_t> frameBgra_;
 
 private:
     SceneKind sceneKind_ = SceneKind::CornellCar;
@@ -4032,6 +4513,8 @@ private:
     }
 
     void cleanup() {
+        for (int slot = 0; slot < kBridgeSlots; ++slot) bridgeDestroyScript(slot);
+        if (g_bridgeApp == this) g_bridgeApp = nullptr;
         if (device_ != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device_);
 
@@ -4195,6 +4678,115 @@ private:
     }
 };
 
+// --- Lua closure implementations (this.* and scene.*) ------------------------
+static int bridge_lua_rotate(lua_State* L) {
+    if (!g_bridgeApp) return 0;
+    const int slot = static_cast<int>(g_lua.tonumberx(L, luaUpvalue(1), nullptr));
+    g_bridgeApp->bridgeRotateSlot(slot,
+                                  static_cast<float>(g_lua.tonumberx(L, 1, nullptr)),
+                                  static_cast<float>(g_lua.tonumberx(L, 2, nullptr)),
+                                  static_cast<float>(g_lua.tonumberx(L, 3, nullptr)));
+    return 0;
+}
+static int bridge_lua_set_rotation(lua_State* L) {
+    if (!g_bridgeApp) return 0;
+    const int slot = static_cast<int>(g_lua.tonumberx(L, luaUpvalue(1), nullptr));
+    g_bridgeApp->bridgeSetRotationSlot(slot,
+                                       static_cast<float>(g_lua.tonumberx(L, 1, nullptr)),
+                                       static_cast<float>(g_lua.tonumberx(L, 2, nullptr)),
+                                       static_cast<float>(g_lua.tonumberx(L, 3, nullptr)));
+    return 0;
+}
+static int bridge_lua_get_rotation(lua_State* L) {
+    const int slot = static_cast<int>(g_lua.tonumberx(L, luaUpvalue(1), nullptr));
+    const glm::vec3 r = g_bridgeApp ? g_bridgeApp->bridgeGetRotationSlot(slot) : glm::vec3(0.0f);
+    g_lua.pushnumber(L, r.x);
+    g_lua.pushnumber(L, r.y);
+    g_lua.pushnumber(L, r.z);
+    return 3;
+}
+static int bridge_lua_set_position(lua_State* L) {
+    if (!g_bridgeApp) return 0;
+    const int slot = static_cast<int>(g_lua.tonumberx(L, luaUpvalue(1), nullptr));
+    g_bridgeApp->bridgeSetPositionSlot(slot,
+                                       static_cast<float>(g_lua.tonumberx(L, 1, nullptr)),
+                                       static_cast<float>(g_lua.tonumberx(L, 2, nullptr)),
+                                       static_cast<float>(g_lua.tonumberx(L, 3, nullptr)));
+    return 0;
+}
+static int bridge_lua_get_position(lua_State* L) {
+    const int slot = static_cast<int>(g_lua.tonumberx(L, luaUpvalue(1), nullptr));
+    const glm::vec3 p = g_bridgeApp ? g_bridgeApp->bridgeGetPositionSlot(slot) : glm::vec3(0.0f);
+    g_lua.pushnumber(L, p.x);
+    g_lua.pushnumber(L, p.y);
+    g_lua.pushnumber(L, p.z);
+    return 3;
+}
+static int bridge_lua_create_cube(lua_State* L) {
+    if (!g_bridgeApp) return 0;
+    const float x = static_cast<float>(g_lua.tonumberx(L, 1, nullptr));
+    const float y = static_cast<float>(g_lua.tonumberx(L, 2, nullptr));
+    const float z = static_cast<float>(g_lua.tonumberx(L, 3, nullptr));
+    float size = static_cast<float>(g_lua.tonumberx(L, 4, nullptr));
+    if (size <= 0.0f) size = 1.0f;
+    const int slot = g_bridgeApp->bridgeAddMesh("Cube", size, size, size, x, y, z);
+    g_lua.pushnumber(L, static_cast<double>(slot));
+    return 1;
+}
+
+// ---- C ABI for the editor bridge (libvkengine_bridge.so) -------------------
+extern "C" {
+
+void* vkengine_create(int quality) {
+    try {
+        auto* app = new VulkanRayTracer();
+        app->bridgeInit(static_cast<Quality>(quality));
+        return app;
+    } catch (const std::exception& e) {
+        std::cerr << "vkengine_create failed: " << e.what() << '\n';
+        return nullptr;
+    }
+}
+
+void vkengine_destroy(void* handle) {
+    delete static_cast<VulkanRayTracer*>(handle);
+}
+
+int vkengine_add_mesh(void* handle, const char* name, float sx, float sy, float sz,
+                      float x, float y, float z) {
+    if (!handle) return -1;
+    return static_cast<VulkanRayTracer*>(handle)->bridgeAddMesh(name, sx, sy, sz, x, y, z);
+}
+
+void vkengine_scene_reset(void* handle) {
+    if (handle) static_cast<VulkanRayTracer*>(handle)->bridgeResetScene();
+}
+
+int vkengine_attach_script(void* handle, int slot, const char* src) {
+    if (!handle || !src) return 0;
+    return static_cast<VulkanRayTracer*>(handle)->bridgeAttachScript(slot, src) ? 1 : 0;
+}
+
+void vkengine_set_light(void* handle, float x, float y, float z) {
+    if (handle) static_cast<VulkanRayTracer*>(handle)->bridgeSetLight(x, y, z);
+}
+
+const char* vkengine_last_error(void* handle) {
+    if (!handle) return "no engine handle";
+    return static_cast<VulkanRayTracer*>(handle)->bridgeLastError();
+}
+
+const uint8_t* vkengine_step(void* handle, float dt, float throttle, float steer,
+                             float orbitYawDelta, float orbitPitchDelta, float orbitDistScale,
+                             int* outW, int* outH) {
+    if (!handle) return nullptr;
+    return static_cast<VulkanRayTracer*>(handle)->bridgeStep(
+        dt, throttle, steer, orbitYawDelta, orbitPitchDelta, orbitDistScale, outW, outH);
+}
+
+} // extern "C"
+
+#ifndef VKENGINE_NO_MAIN
 int main(int argc, char** argv) {
     int captureFrames = 0;
     std::string capturePath, modelPath;
@@ -4235,3 +4827,4 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+#endif // VKENGINE_NO_MAIN

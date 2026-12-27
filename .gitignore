@@ -1,0 +1,34 @@
+# CMake / C++ build output
+build/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.o
+*.a
+*.so
+*.spv
+*.ppm
+
+# Rust / editor build output
+editor/target/
+target/
+**/*.rs.bk
+
+# CMake FetchContent scratch (if configured in-tree)
+_deps/
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.iml
+.cache/
+.clangd/
+compile_flags.txt
+
+# OS / misc
+.DS_Store
+Thumbs.db
+*.swp
+*~

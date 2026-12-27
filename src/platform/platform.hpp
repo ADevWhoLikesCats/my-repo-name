@@ -66,6 +66,7 @@ public:
 
     virtual bool shouldClose() const = 0;
     virtual void setShouldClose(bool value) = 0;
+    virtual void hide() = 0;
 
     // Size of the drawable framebuffer in pixels (may differ from window size
     // on HiDPI displays).

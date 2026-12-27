@@ -97,6 +97,8 @@ public:
         glfwSetWindowShouldClose(handle_, value ? GLFW_TRUE : GLFW_FALSE);
     }
 
+    void hide() override { glfwHideWindow(handle_); }
+
     FramebufferSize framebufferSize() const override {
         FramebufferSize size;
         glfwGetFramebufferSize(handle_, &size.width, &size.height);
