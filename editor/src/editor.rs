@@ -68,6 +68,18 @@ impl Quality {
             Quality::High => 2,
         }
     }
+
+    pub fn default_rt(self) -> bool {
+        !matches!(self, Quality::Low)
+    }
+
+    pub fn default_bounces(self) -> i32 {
+        match self {
+            Quality::Low => 1,
+            Quality::Medium => 2,
+            Quality::High => 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +106,53 @@ impl Tool {
             Tool::Scale => "Scale",
         }
     }
+}
+
+#[derive(Clone)]
+struct MeshDesc {
+    node_id: usize,
+    name: String,
+    scale: (f32, f32, f32),
+    pos: (f32, f32, f32),
+    script: Option<String>,
+    albedo: u32,
+    metallic: f32,
+    roughness: f32,
+    emission: u32,
+}
+
+const ALBEDO_SWATCHES: [u32; 12] = [
+    0xE67A14, 0xF2C14E, 0xD94F3D, 0x33A64D, 0x2BB5A0, 0x2673D9,
+    0x7A5CD6, 0xB34099, 0xE8E8E8, 0x8A8F98, 0x4A4F57, 0x1C1E22,
+];
+const MATERIAL_PALETTE: [u32; 4] = [0xE67A14, 0x2673D9, 0x33A64D, 0xB34099];
+
+fn hex_rgb(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+    ]
+}
+
+fn hex_emission(hex: u32) -> [f32; 3] {
+    if hex == 0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        let c = hex_rgb(hex);
+        [c[0] * 2.5, c[1] * 2.5, c[2] * 2.5]
+    }
+}
+
+fn default_material(index: usize) -> (u32, f32, f32, u32) {
+    (MATERIAL_PALETTE[index % MATERIAL_PALETTE.len()], 0.25, 0.35, 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightTab {
+    Inspector,
+    Materials,
+    RenderLab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +201,15 @@ pub struct Editor {
     cube_slot: Option<i32>,
     next_mesh: usize,
     mesh_slots: Vec<(String, i32)>,
+    scene_objects: Vec<MeshDesc>,
+    right_tab: RightTab,
+    selected_material: usize,
+    script_attached: bool,
+    // Render lab overrides.
+    rl_bounces: i32,
+    rl_rt_fallbacks: bool,
+    rl_exposure: f32,
+    rl_light: f32,
     // Gizmo / orbit state mirrored from the engine camera.
     cam_yaw: f32,
     cam_pitch: f32,
@@ -161,17 +229,22 @@ impl Editor {
         let focus = cx.focus_handle();
         let script_focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let start_quality = match std::env::var("VKENGINE_QUALITY").as_deref() {
+            Ok("medium") => Quality::Medium,
+            Ok("high") => Quality::High,
+            _ => Quality::Low,
+        };
         let mut editor = Self {
             nodes: scene::initial_scene(),
             selected: 2, // Cube 1
             next_id: 100,
-            quality: Quality::Low,
+            quality: start_quality,
             play: PlayState::Stopped,
             tool: Tool::Select,
             bottom_tab: BottomTab::Console,
             logs: Vec::new(),
             focus,
-            engine: Engine::new(Quality::Low.index()),
+            engine: Engine::new(start_quality.index()),
             frame: None,
             engine_frames: 0,
             script_text: DEFAULT_SCRIPT.to_string(),
@@ -181,6 +254,14 @@ impl Editor {
             cube_slot: None,
             next_mesh: 1,
             mesh_slots: Vec::new(),
+            scene_objects: Vec::new(),
+            right_tab: RightTab::Inspector,
+            selected_material: 0,
+            script_attached: true,
+            rl_bounces: 0,
+            rl_rt_fallbacks: start_quality.default_rt(),
+            rl_exposure: 1.1,
+            rl_light: 1.0,
             cam_yaw: 0.616,
             cam_pitch: 0.320,
             cam_dist: 6.193,
@@ -193,6 +274,12 @@ impl Editor {
             drag_last: (0.0, 0.0),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
         };
+        match std::env::var("VKENGINE_TAB").unwrap_or_default().as_str() {
+            "materials" => editor.right_tab = RightTab::Materials,
+            "renderlab" => editor.right_tab = RightTab::RenderLab,
+            "script" => editor.bottom_tab = BottomTab::Script,
+            _ => {}
+        }
         editor.log(LogLevel::Info, "vkengine editor started");
         editor.log(LogLevel::Info, "platform: GPUI · Wayland · wgpu");
         if editor.engine.is_some() {
@@ -206,19 +293,91 @@ impl Editor {
     }
 
     fn spawn_default_scene(&mut self) {
+        let (albedo, metallic, roughness, emission) = default_material(0);
+        self.scene_objects.push(MeshDesc {
+            node_id: 2,
+            name: "Cube".into(),
+            scale: (1.0, 1.0, 1.0),
+            pos: (0.0, 0.9, 0.0),
+            script: Some(self.script_text.clone()),
+            albedo,
+            metallic,
+            roughness,
+            emission,
+        });
+        self.rebuild_engine_scene();
+    }
+
+    fn apply_render_params_engine(&mut self) {
         if let Some(engine) = self.engine.as_mut() {
-            if let Some(slot) = engine.add_mesh("Cube", (1.0, 1.0, 1.0), (0.0, 0.9, 0.0)) {
-                self.cube_slot = Some(slot);
-                let ok = engine.attach_script(slot, DEFAULT_SCRIPT);
-                if ok {
-                    self.script_status = "running".into();
-                    self.log(LogLevel::Ok, "mesh 'Cube 1' created · Spin.lua attached");
-                } else {
+            engine.set_render_params(
+                self.rl_bounces,
+                self.rl_rt_fallbacks,
+                self.rl_exposure,
+                self.rl_light,
+            );
+        }
+    }
+
+    /// (Re)create all scene meshes, materials and attached scripts in the
+    /// current engine instance. Called after startup and whenever the engine
+    /// restarts (quality switch, mesh deletion, ...).
+    fn rebuild_engine_scene(&mut self) {
+        self.cube_slot = None;
+        self.mesh_slots.clear();
+        let mut attached = 0usize;
+        let mut warnings: Vec<String> = Vec::new();
+        let script_text = self.script_text.clone();
+        let script_attached = self.script_attached;
+        if let Some(engine) = self.engine.as_mut() {
+            for (i, desc) in self.scene_objects.iter().enumerate() {
+                let Some(slot) = engine.add_mesh(&desc.name, desc.scale, desc.pos) else {
                     let err = engine.last_error();
-                    self.script_status = "error".into();
-                    self.log(LogLevel::Warn, format!("lua: {err}"));
+                    warnings.push(format!("mesh '{}' failed: {err}", desc.name));
+                    continue;
+                };
+                self.mesh_slots.push((desc.name.clone(), slot));
+                if i == 0 {
+                    self.cube_slot = Some(slot);
+                }
+                engine.set_material(
+                    slot,
+                    hex_rgb(desc.albedo),
+                    desc.metallic,
+                    desc.roughness,
+                    hex_emission(desc.emission),
+                );
+                if desc.script.is_some() && (i != 0 || script_attached) {
+                    let src = if i == 0 {
+                        script_text.as_str()
+                    } else {
+                        desc.script.as_deref().unwrap_or("")
+                    };
+                    if engine.attach_script(slot, src) {
+                        attached += 1;
+                    } else {
+                        let err = engine.last_error();
+                        warnings.push(format!("lua '{}': {err}", desc.name));
+                    }
                 }
             }
+        }
+        for w in warnings {
+            self.log(LogLevel::Warn, w);
+        }
+        if attached > 0 {
+            self.script_status = "running".into();
+        }
+        self.apply_render_params_engine();
+        if !self.scene_objects.is_empty() {
+            self.log(
+                LogLevel::Ok,
+                format!(
+                    "scene restored: {} mesh(es), {} script(s)",
+                    self.mesh_slots.len(),
+                    attached
+                ),
+            );
         }
     }
 
@@ -241,25 +400,145 @@ impl Editor {
                 ),
             )
         };
+        let node_id = self.next_id;
+        self.next_id += 1;
+        let (albedo, metallic, roughness, emission) = default_material(self.scene_objects.len());
+        self.scene_objects.push(MeshDesc {
+            node_id,
+            name: name.clone(),
+            scale,
+            pos,
+            script: None,
+            albedo,
+            metallic,
+            roughness,
+            emission,
+        });
+        self.next_mesh += 1;
+        self.nodes.push(OutlinerNode {
+            id: node_id,
+            name: name.clone(),
+            kind: NodeKind::Mesh,
+            depth: 1,
+            children: 0,
+        });
+        let mut msg = None;
         if let Some(engine) = self.engine.as_mut() {
             if let Some(slot) = engine.add_mesh(&name, scale, pos) {
-                self.next_mesh += 1;
+                engine.set_material(
+                    slot,
+                    hex_rgb(albedo),
+                    metallic,
+                    roughness,
+                    hex_emission(emission),
+                );
                 self.mesh_slots.push((name.clone(), slot));
-                let id = self.next_id;
-                self.next_id += 1;
-                self.nodes.push(OutlinerNode {
-                    id,
-                    name: name.clone(),
-                    kind: NodeKind::Mesh,
-                    depth: 1,
-                    children: 0,
-                });
-                self.log(LogLevel::Ok, format!("created mesh '{name}' (slot {slot})"));
+                msg = Some((true, format!("created mesh '{name}' (slot {slot})")));
             } else {
                 let err = engine.last_error();
-                self.log(LogLevel::Warn, format!("mesh creation failed: {err}"));
+                msg = Some((false, format!("mesh creation failed: {err}")));
             }
         }
+        if let Some((ok, text)) = msg {
+            self.log(if ok { LogLevel::Ok } else { LogLevel::Warn }, text);
+        }
+        cx.notify();
+    }
+
+    fn delete_mesh_by_node(&mut self, node_id: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.scene_objects.iter().position(|m| m.node_id == node_id) else {
+            return;
+        };
+        let name = self.scene_objects[idx].name.clone();
+        self.scene_objects.remove(idx);
+        self.nodes.retain(|n| n.id != node_id);
+        if self.selected_material >= self.scene_objects.len() {
+            self.selected_material = 0;
+        }
+        if self.selected == node_id {
+            self.selected = 0;
+        }
+        if let Some(engine) = self.engine.as_mut() {
+            engine.scene_reset();
+        }
+        self.rebuild_engine_scene();
+        self.log(LogLevel::Cmd, format!("deleted mesh '{name}'"));
+        cx.notify();
+    }
+
+    fn update_selected_material(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut MeshDesc)) {
+        let idx = self.selected_material;
+        let Some(desc) = self.scene_objects.get_mut(idx) else {
+            return;
+        };
+        f(desc);
+        let name = desc.name.clone();
+        let (albedo, metallic, roughness, emission) =
+            (desc.albedo, desc.metallic, desc.roughness, desc.emission);
+        let slot = self.mesh_slots.get(idx).map(|(_, s)| *s);
+        if let (Some(engine), Some(slot)) = (self.engine.as_mut(), slot) {
+            engine.set_material(
+                slot,
+                hex_rgb(albedo),
+                metallic,
+                roughness,
+                hex_emission(emission),
+            );
+        }
+        self.log(LogLevel::Cmd, format!("material '{name}' updated"));
+        cx.notify();
+    }
+
+    fn set_script_attached(&mut self, attached: bool, cx: &mut Context<Self>) {
+        if self.script_attached == attached {
+            return;
+        }
+        self.script_attached = attached;
+        if let Some(slot) = self.cube_slot {
+            let text = self.script_text.clone();
+            if let Some(engine) = self.engine.as_mut() {
+                if attached {
+                    if engine.attach_script(slot, &text) {
+                        self.script_status = "running".into();
+                        self.log(LogLevel::Ok, "Spin.lua attached to Cube 1");
+                    } else {
+                        let err = engine.last_error();
+                        self.script_status = "error".into();
+                        self.log(LogLevel::Warn, format!("lua: {err}"));
+                    }
+                } else {
+                    engine.detach_script(slot);
+                    self.script_status = "detached".into();
+                    self.log(LogLevel::Cmd, "Spin.lua detached from Cube 1");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_render_lab(&mut self, key: &'static str, value: f32, cx: &mut Context<Self>) {
+        match key {
+            "bounces" => self.rl_bounces = value as i32,
+            "rt" => self.rl_rt_fallbacks = value > 0.5,
+            "exposure" => self.rl_exposure = value.max(0.1),
+            "light" => self.rl_light = value.max(0.05),
+            _ => {}
+        }
+        self.apply_render_params_engine();
+        self.log(LogLevel::Cmd, format!("render lab · {key} = {value}"));
+        cx.notify();
+    }
+
+    fn reset_render_lab(&mut self, cx: &mut Context<Self>) {
+        self.rl_bounces = 0;
+        self.rl_rt_fallbacks = self.quality.default_rt();
+        self.rl_exposure = 1.1;
+        self.rl_light = 1.0;
+        self.apply_render_params_engine();
+        if let Some(engine) = self.engine.as_mut() {
+            engine.reset_accumulation();
+        }
+        self.log(LogLevel::Cmd, "render settings reset");
         cx.notify();
     }
 
@@ -272,6 +551,7 @@ impl Editor {
         };
         let text = self.script_text.clone();
         if engine.attach_script(slot, &text) {
+            self.script_attached = true;
             self.script_status = "running".into();
             self.log(LogLevel::Ok, "Spin.lua applied to Cube 1");
         } else {
@@ -399,18 +679,35 @@ impl Editor {
             )
             .child(
                 div()
-                    .id("script-apply")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(theme::BG_APP))
-                    .bg(c(theme::GREEN))
-                    .hover(|s| s.bg(c(theme::ACCENT)))
-                    .child("Apply Script")
-                    .on_click(cx.listener(|this, _ev, _window, cx| this.apply_script(cx))),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::ui_button(
+                        "script-toggle",
+                        if self.script_attached { "Detach" } else { "Attach" },
+                        self.script_attached,
+                        theme::ACCENT,
+                        cx.listener(|this, _ev, _window, cx| {
+                            let next = !this.script_attached;
+                            this.set_script_attached(next, cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("script-apply")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(theme::BG_APP))
+                            .bg(c(theme::GREEN))
+                            .hover(|s| s.bg(c(theme::ACCENT)))
+                            .child("Apply Script")
+                            .on_click(cx.listener(|this, _ev, _window, cx| this.apply_script(cx))),
+                    ),
             );
 
         let mut editor_box = div()
@@ -540,9 +837,14 @@ impl Editor {
             self.log(LogLevel::Cmd, format!("quality = {} ({})", quality.label(), quality.detail()));
             self.engine = None;
             self.frame = None;
+            self.rl_bounces = 0;
+            self.rl_rt_fallbacks = quality.default_rt();
+            self.rl_exposure = 1.1;
+            self.rl_light = 1.0;
             self.engine = Engine::new(quality.index());
             if self.engine.is_some() {
                 self.log(LogLevel::Ok, format!("engine restarted at {}", quality.label()));
+                self.rebuild_engine_scene();
             }
             self.engine_frames = 0;
             cx.notify();
@@ -1341,7 +1643,106 @@ impl Editor {
             .child(self.render_gizmos(cx))
     }
 
-    fn render_inspector(&self) -> Div {
+    fn ui_button(
+        id: impl Into<SharedString>,
+        label: &str,
+        active: bool,
+        accent: u32,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(c(if active { theme::BG_APP } else { theme::TEXT_DIM }))
+            .bg(c(if active { accent } else { theme::BG_INPUT }))
+            .border_1()
+            .border_color(c(if active { accent } else { theme::BORDER }))
+            .hover(|s| s.bg(c(theme::BG_HOVER)))
+            .child(SharedString::from(label.to_string()))
+            .on_click(listener)
+    }
+
+    fn section_label(text: &str) -> Div {
+        div()
+            .px_3()
+            .pt_3()
+            .pb_1()
+            .text_size(px(9.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(theme::TEXT_FAINT))
+            .child(SharedString::from(text.to_string()))
+    }
+
+    fn render_right_panel(&self, cx: &mut Context<Self>) -> Div {
+        let mut tabs = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(28.0))
+            .bg(c(theme::BG_PANEL_HEADER))
+            .border_b_1()
+            .border_color(c(theme::BORDER));
+        for (tab, label) in [
+            (RightTab::Inspector, "Inspector"),
+            (RightTab::Materials, "Materials"),
+            (RightTab::RenderLab, "Render Lab"),
+        ] {
+            let active = self.right_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(SharedString::from(format!("rtab-{label}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .px_3()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(c(if active { theme::TEXT } else { theme::TEXT_DIM }))
+                    .bg(c(if active { theme::BG_TAB_ACTIVE } else { theme::BG_PANEL_HEADER }))
+                    .border_b_1()
+                    .border_color(c(if active { theme::ACCENT } else { theme::BG_PANEL_HEADER }))
+                    .hover(|s| s.bg(c(theme::BG_HOVER)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if this.right_tab != tab {
+                            this.right_tab = tab;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let body: gpui::AnyElement = match self.right_tab {
+            RightTab::Inspector => self.render_inspector_tab(cx).into_any_element(),
+            RightTab::Materials => self.render_materials_tab(cx).into_any_element(),
+            RightTab::RenderLab => self.render_render_lab(cx).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w(px(310.0))
+            .h_full()
+            .flex_none()
+            .bg(c(theme::BG_PANEL))
+            .border_l_1()
+            .border_color(c(theme::BORDER))
+            .child(tabs)
+            .child(body)
+    }
+
+    fn render_inspector_tab(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let selected = self
             .nodes
             .iter()
@@ -1441,17 +1842,519 @@ impl Editor {
             );
         }
 
-        div()
+        // Mesh actions: attach/detach script, edit material, delete mesh.
+        let mesh_idx = self
+            .scene_objects
+            .iter()
+            .position(|m| m.node_id == selected.id);
+        if let Some(mi) = mesh_idx {
+            let node_id = selected.id;
+            body = body.child(Self::section_label("SCRIPT COMPONENT"));
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_3()
+                    .pb_2()
+                    .child(Self::ui_button(
+                        "insp-toggle-script",
+                        if self.script_attached { "Detach Script" } else { "Attach Script" },
+                        self.script_attached,
+                        theme::ACCENT,
+                        cx.listener(|this, _ev, _w, cx| {
+                            let next = !this.script_attached;
+                            this.set_script_attached(next, cx);
+                        }),
+                    ))
+                    .child(Self::ui_button(
+                        "insp-edit-mat",
+                        "Edit Material",
+                        false,
+                        theme::ACCENT,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.selected_material = mi;
+                            this.right_tab = RightTab::Materials;
+                            cx.notify();
+                        }),
+                    )),
+            );
+            body = body.child(Self::section_label("MESH"));
+            body = body.child(
+                div().flex().flex_row().gap_2().px_3().pb_3().child(Self::ui_button(
+                    "insp-delete",
+                    "Delete Mesh",
+                    false,
+                    theme::RED,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.delete_mesh_by_node(node_id, cx);
+                    }),
+                )),
+            );
+        }
+
+        body.into_any_element()
+    }
+
+    fn render_materials_tab(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut body = div()
+            .id("mat-scroll")
             .flex()
             .flex_col()
-            .w(px(300.0))
-            .h_full()
-            .flex_none()
-            .bg(c(theme::BG_PANEL))
-            .border_l_1()
-            .border_color(c(theme::BORDER))
-            .child(Self::panel_header("INSPECTOR", None))
-            .child(body)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(c(theme::BG_PANEL));
+
+        body = body.child(Self::section_label("MATERIAL VIEWER"));
+        if self.scene_objects.is_empty() {
+            body = body.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(c(theme::TEXT_FAINT))
+                    .child("No meshes — add one from the toolbar."),
+            );
+        }
+        for (i, m) in self.scene_objects.iter().enumerate() {
+            let selected = i == self.selected_material;
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("mat-{i}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(c(if selected { theme::BG_SELECTED } else { theme::BG_PANEL }))
+                    .border_l_1()
+                    .border_color(c(if selected { theme::ACCENT } else { theme::BG_PANEL }))
+                    .hover(|s| s.bg(c(theme::BG_HOVER)))
+                    .child(
+                        div()
+                            .size(px(16.0))
+                            .rounded_sm()
+                            .bg(c(m.albedo))
+                            .border_1()
+                            .border_color(c(theme::BORDER_STRONG)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(c(theme::TEXT))
+                            .child(SharedString::from(m.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .font_family("DejaVu Sans Mono")
+                            .text_size(px(9.5))
+                            .text_color(c(theme::TEXT_FAINT))
+                            .child(SharedString::from(format!(
+                                "M{:.0} R{:.0}",
+                                m.metallic * 100.0,
+                                m.roughness * 100.0
+                            ))),
+                    )
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.selected_material = i;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let Some(m) = self.scene_objects.get(self.selected_material) else {
+            return body.into_any_element();
+        };
+
+        body = body.child(Self::section_label("MATERIAL EDITOR"));
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .mx_2()
+                .p_2()
+                .rounded_sm()
+                .bg(c(theme::BG_INPUT))
+                .border_1()
+                .border_color(c(theme::BORDER))
+                .child(
+                    div()
+                        .size(px(44.0))
+                        .rounded_md()
+                        .bg(c(m.albedo))
+                        .border_1()
+                        .border_color(c(theme::BORDER_STRONG)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(m.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .font_family("DejaVu Sans Mono")
+                                .text_size(px(10.0))
+                                .text_color(c(theme::TEXT_DIM))
+                                .child(SharedString::from(format!(
+                                    "#{:06X} · metal {:.2} · rough {:.2}",
+                                    m.albedo, m.metallic, m.roughness
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(c(if m.emission != 0 {
+                                    theme::YELLOW
+                                } else {
+                                    theme::TEXT_FAINT
+                                }))
+                                .child(if m.emission != 0 {
+                                    "emissive"
+                                } else {
+                                    "no emission"
+                                }),
+                        ),
+                ),
+        );
+
+        // Albedo swatches.
+        body = body.child(Self::section_label("ALBEDO"));
+        let mut row = div().flex().flex_row().flex_wrap().gap_1().px_3().pb_2();
+        for hex in ALBEDO_SWATCHES {
+            let active = m.albedo == hex;
+            row = row.child(
+                Self::ui_button(
+                    SharedString::from(format!("sw-{hex:06x}")),
+                    "",
+                    false,
+                    theme::ACCENT,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.update_selected_material(cx, |d| d.albedo = hex);
+                    }),
+                )
+                .w(px(20.0))
+                .h(px(18.0))
+                .bg(c(hex))
+                .border_2()
+                .border_color(c(if active { theme::TEXT } else { theme::BORDER })),
+            );
+        }
+        body = body.child(row);
+
+        // Metallic.
+        body = body.child(Self::section_label("METALLIC"));
+        let mut row = div().flex().flex_row().items_center().gap_1().px_3().pb_2().child(
+            div()
+                .w(px(70.0))
+                .text_size(px(11.0))
+                .text_color(c(theme::TEXT_DIM))
+                .child(SharedString::from(format!("{:.2}", m.metallic))),
+        );
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("mt-{v:.2}")),
+                &format!("{v:.2}"),
+                (m.metallic - v).abs() < 0.01,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.update_selected_material(cx, |d| d.metallic = v);
+                }),
+            ));
+        }
+        body = body.child(row);
+
+        // Roughness.
+        body = body.child(Self::section_label("ROUGHNESS"));
+        let mut row = div().flex().flex_row().items_center().gap_1().px_3().pb_2().child(
+            div()
+                .w(px(70.0))
+                .text_size(px(11.0))
+                .text_color(c(theme::TEXT_DIM))
+                .child(SharedString::from(format!("{:.2}", m.roughness))),
+        );
+        for v in [0.05f32, 0.2, 0.4, 0.65, 0.9] {
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("rg-{v:.2}")),
+                &format!("{v:.2}"),
+                (m.roughness - v).abs() < 0.01,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.update_selected_material(cx, |d| d.roughness = v);
+                }),
+            ));
+        }
+        body = body.child(row);
+
+        // Emission.
+        body = body.child(Self::section_label("EMISSION"));
+        let mut row = div().flex().flex_row().items_center().gap_1().px_3().pb_3();
+        for (label, hex) in [
+            ("Off", 0u32),
+            ("Warm", 0xffb060),
+            ("Cool", 0x60a0ff),
+            ("Green", 0x66ff88),
+            ("Red", 0xff5577),
+        ] {
+            let active = m.emission == hex;
+            row = row.child(
+                Self::ui_button(
+                    SharedString::from(format!("em-{label}")),
+                    label,
+                    active,
+                    theme::YELLOW,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.update_selected_material(cx, |d| d.emission = hex);
+                    }),
+                ),
+            );
+        }
+        body = body.child(row);
+
+        body.into_any_element()
+    }
+
+    fn render_render_lab(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut body = div()
+            .id("rl-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(c(theme::BG_PANEL));
+
+        // Quality preset.
+        body = body.child(Self::section_label("QUALITY PRESET"));
+        let mut row = div().flex().flex_row().gap_1().px_3().pb_2();
+        for q in [Quality::Low, Quality::Medium, Quality::High] {
+            let active = self.quality == q;
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("rl-q-{}", q.label())),
+                q.label(),
+                active,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| this.set_quality(q, cx)),
+            ));
+        }
+        body = body.child(row);
+        body = body.child(
+            div()
+                .px_3()
+                .pb_2()
+                .text_size(px(10.5))
+                .text_color(c(theme::TEXT_FAINT))
+                .child(SharedString::from(self.quality.detail())),
+        );
+
+        // Ray tracer: max bounces + RT fallbacks.
+        body = body.child(Self::section_label("RAY TRACER"));
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_size(px(11.0))
+                    .text_color(c(theme::TEXT_DIM))
+                    .child("Max bounces"),
+            );
+        for (label, v) in [("Auto", 0i32), ("1", 1), ("2", 2), ("4", 4), ("8", 8)] {
+            let active = self.rl_bounces == v;
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("rl-b-{label}")),
+                label,
+                active,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.set_render_lab("bounces", v as f32, cx);
+                }),
+            ));
+        }
+        body = body.child(row);
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_size(px(11.0))
+                    .text_color(c(theme::TEXT_DIM))
+                    .child("RT fallbacks"),
+            );
+        for (label, on) in [("On", true), ("Off", false)] {
+            let active = self.rl_rt_fallbacks == on;
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("rl-rt-{label}")),
+                label,
+                active,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.set_render_lab("rt", if on { 1.0 } else { 0.0 }, cx);
+                }),
+            ));
+        }
+        body = body.child(row);
+
+        // Tonemap exposure.
+        body = body.child(Self::section_label("TONEMAP"));
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_size(px(11.0))
+                    .text_color(c(theme::TEXT_DIM))
+                    .child("Exposure"),
+            );
+        for v in [0.6f32, 1.0, 1.5, 2.2] {
+            let active = (self.rl_exposure - v).abs() < 0.03;
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("rl-exp-{v:.1}")),
+                &format!("{v:.1}"),
+                active,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.set_render_lab("exposure", v, cx);
+                }),
+            ));
+        }
+        body = body.child(row);
+
+        // Light intensity.
+        body = body.child(Self::section_label("LIGHT"));
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_size(px(11.0))
+                    .text_color(c(theme::TEXT_DIM))
+                    .child("Intensity"),
+            );
+        for v in [0.5f32, 1.0, 1.5, 2.5] {
+            let active = (self.rl_light - v).abs() < 0.03;
+            row = row.child(Self::ui_button(
+                SharedString::from(format!("rl-li-{v:.1}")),
+                &format!("{v:.1}"),
+                active,
+                theme::ACCENT,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.set_render_lab("light", v, cx);
+                }),
+            ));
+        }
+        body = body.child(row);
+
+        // Actions.
+        body = body.child(Self::section_label("ACTIONS"));
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .px_3()
+                .pb_3()
+                .child(Self::ui_button(
+                    "rl-reset-accum",
+                    "Reset Accumulation",
+                    false,
+                    theme::ACCENT,
+                    cx.listener(|this, _ev, _w, cx| {
+                        if let Some(engine) = this.engine.as_mut() {
+                            engine.reset_accumulation();
+                        }
+                        this.log(LogLevel::Cmd, "accumulation reset");
+                        cx.notify();
+                    }),
+                ))
+                .child(Self::ui_button(
+                    "rl-reset-all",
+                    "Reset Settings",
+                    false,
+                    theme::ACCENT,
+                    cx.listener(|this, _ev, _w, cx| this.reset_render_lab(cx)),
+                )),
+        );
+
+        // Status readout.
+        body = body.child(Self::section_label("STATUS"));
+        let effective_bounces = if self.rl_bounces > 0 {
+            self.rl_bounces
+        } else {
+            self.quality.default_bounces()
+        };
+        let (res_text, frames_text) = match self.engine.as_ref() {
+            Some(e) => (format!("{}×{}", e.width, e.height), format!("{}", self.engine_frames)),
+            None => ("—".into(), "0".into()),
+        };
+        for (k, v) in [
+            ("Resolution", res_text),
+            ("Frames", frames_text),
+            ("Bounces", format!("{effective_bounces}{}", if self.rl_bounces > 0 { " (override)" } else { " (auto)" })),
+            ("RT fallbacks", if self.rl_rt_fallbacks { "on".into() } else { "off".into() }),
+            ("Exposure", format!("{:.2}", self.rl_exposure)),
+            ("Light scale", format!("{:.2}", self.rl_light)),
+        ] {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(c(theme::TEXT_DIM))
+                            .child(SharedString::from(k)),
+                    )
+                    .child(
+                        div()
+                            .font_family("DejaVu Sans Mono")
+                            .text_size(px(11.0))
+                            .text_color(c(theme::TEXT))
+                            .child(SharedString::from(v)),
+                    ),
+            );
+        }
+        body = body.child(div().h(px(12.0)));
+        body.into_any_element()
     }
 
     fn render_bottom(&self, cx: &mut Context<Self>) -> Div {
@@ -1692,7 +2595,7 @@ impl Render for Editor {
                     .min_h_0()
                     .child(self.render_outliner(cx))
                     .child(self.render_viewport(cx))
-                    .child(self.render_inspector()),
+                    .child(self.render_right_panel(cx)),
             )
             .child(self.render_bottom(cx))
             .child(self.render_status())

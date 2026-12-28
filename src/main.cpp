@@ -1330,6 +1330,7 @@ public:
         quality_ = quality;
         settings_ = qualitySettings(quality);
         captureMode_ = false;
+        bridgeActive_ = true;
         initWindow();
         window_->hide(); // engine renders off-screen; the editor shows the frames
         initVulkan();
@@ -1423,6 +1424,51 @@ public:
 
     const char* bridgeLastError() const { return bridgeError_.c_str(); }
 
+    // ---- Material / scene / render-lab API ---------------------------------
+    void bridgeSetMaterial(int slot, float r, float g, float b, float metallic,
+                           float roughness, float er, float eg, float eb) {
+        if (slot < 0 || slot >= kBridgeSlots || bridgeSlotMaterial_[slot] < 0) return;
+        Material& m = scene_.materials[bridgeSlotMaterial_[slot]];
+        m.albedo = glm::vec4(r, g, b, 1.0f);
+        m.params = glm::vec4(metallic, roughness, 1.0f, 0.0f);
+        m.emission = glm::vec4(er, eg, eb, 0.0f);
+        updateHostBuffer(materialBufferMemory_, scene_.materials);
+        sampleIndex_ = 0;
+    }
+
+    void bridgeRemoveMesh(int slot) {
+        if (slot < 0 || slot >= kBridgeSlots || bridgeSlotObject_[slot] < 0) return;
+        bridgeDestroyScript(slot);
+        bridgeSlotActive_[slot] = false;
+        bridgeScale_[slot] = glm::vec3(0.0f);
+        bridgeRebuild();
+    }
+
+    void bridgeDetachScript(int slot) {
+        if (slot < 0 || slot >= kBridgeSlots) return;
+        bridgeDestroyScript(slot);
+    }
+
+    void bridgeSetRenderParams(int maxBounces, int rtFallbacks, float exposure,
+                               float lightScale) {
+        if (maxBounces > 0) bridgeMaxBounces_ = maxBounces;
+        bridgeRtFallbacks_ = rtFallbacks != 0;
+        bridgeExposure_ = std::clamp(exposure, 0.1f, 8.0f);
+        bridgeLightScale_ = std::clamp(lightScale, 0.05f, 8.0f);
+        // Light buffer + visible light quad material.
+        const glm::vec3 base(6.5f, 6.0f, 5.4f);
+        scene_.light.emission = glm::vec4(base * bridgeLightScale_, 1.0f);
+        updateHostBuffer(lightBufferMemory_, std::vector<GpuLight>{scene_.light});
+        if (bridgeLightMaterial_ >= 0) {
+            scene_.materials[bridgeLightMaterial_].emission =
+                glm::vec4(base * bridgeLightScale_, 0.0f);
+            updateHostBuffer(materialBufferMemory_, scene_.materials);
+        }
+        sampleIndex_ = 0;
+    }
+
+    void bridgeResetAccumulation() { sampleIndex_ = 0; }
+
     // Move the key area light (editor light gizmo). Updates both the shading
     // light (NEE buffer) and the visible light quad mesh.
     void bridgeSetLight(float x, float y, float z) {
@@ -1434,7 +1480,7 @@ public:
         scene_.light.edgeV = glm::vec4(2.0f * halfV, 0.0f);
         scene_.light.normal =
             glm::vec4(glm::normalize(glm::cross(2.0f * half, 2.0f * halfV)), 0.0f);
-        scene_.light.emission = glm::vec4(6.5f, 6.0f, 5.4f, 1.0f);
+        scene_.light.emission = glm::vec4(glm::vec3(6.5f, 6.0f, 5.4f) * bridgeLightScale_, 1.0f);
         updateHostBuffer(lightBufferMemory_, std::vector<GpuLight>{scene_.light});
         bridgeLightOffset_ += newPos - bridgeLightPos_;
         bridgeLightPos_ = newPos;
@@ -1530,6 +1576,24 @@ private:
                 break;
             }
         }
+        bridgeSlotMaterial_.fill(-1);
+        for (int slot = 0; slot < kBridgeSlots; ++slot) {
+            const int objIdx = bridgeSlotObject_[slot];
+            if (objIdx < 0) continue;
+            const ObjectRange& range = scene_.objects[objIdx];
+            if (range.primCount > 0) {
+                bridgeSlotMaterial_[slot] = static_cast<int>(
+                    scene_.primitives[range.firstPrim].meta.y);
+            }
+        }
+        bridgeLightMaterial_ = -1;
+        if (bridgeLightObj_ >= 0) {
+            const ObjectRange& range = scene_.objects[bridgeLightObj_];
+            if (range.primCount > 0) {
+                bridgeLightMaterial_ = static_cast<int>(
+                    scene_.primitives[range.firstPrim].meta.y);
+            }
+        }
         bridgeRebuild();
     }
 
@@ -1603,6 +1667,13 @@ private:
         sampleIndex_ = 0;
     }
 
+    std::array<int, kBridgeSlots> bridgeSlotMaterial_{};
+    int bridgeLightMaterial_ = -1;
+    bool bridgeActive_ = false;
+    bool bridgeRtFallbacks_ = false;
+    int bridgeMaxBounces_ = 0;
+    float bridgeExposure_ = 1.1f;
+    float bridgeLightScale_ = 1.0f;
     int bridgeLightObj_ = -1;
     glm::vec3 bridgeLightPos_{-2.2f, 3.2f, 1.8f};
     glm::vec3 bridgeLightOffset_{0.0f};
@@ -1680,7 +1751,7 @@ private:
         for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
             glm::vec3 c(halfToFloat(src[i * 4 + 0]), halfToFloat(src[i * 4 + 1]),
                         halfToFloat(src[i * 4 + 2]));
-            c *= 1.1f;
+            c *= bridgeExposure_;
             const float a = 2.51f, b = 0.03f, cc = 2.43f, d = 0.59f, e = 0.14f;
             c = glm::clamp((c * (a * c + b)) / (c * (cc * c + d) + e), 0.0f, 1.0f);
             const uint8_t r = static_cast<uint8_t>(glm::clamp(toSrgb(c[0]), 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -3996,12 +4067,16 @@ private:
                 pc.camPos = glm::vec4(camPos_, std::tan(glm::radians(kCameraFovDeg) * 0.5f));
                 pc.camRight = glm::vec4(right, static_cast<float>(w) / static_cast<float>(h));
                 // camUp.w carries quality flags (bit 0 = enable expensive RT fallbacks).
-                pc.camUp = glm::vec4(up, settings_.rtFallbacks ? 1.0f : 0.0f);
+                const bool rtFallbacks =
+                    bridgeActive_ ? bridgeRtFallbacks_ : settings_.rtFallbacks;
+                pc.camUp = glm::vec4(up, rtFallbacks ? 1.0f : 0.0f);
                 pc.camForward = glm::vec4(forward, 0.0f);
                 pc.sampleIndex = sampleIndex_;
                 pc.width = w;
                 pc.height = h;
-                pc.maxBounces = settings_.maxBounces;
+                pc.maxBounces = (bridgeActive_ && bridgeMaxBounces_ > 0)
+                                    ? static_cast<uint32_t>(bridgeMaxBounces_)
+                                    : settings_.maxBounces;
                 vkCmdPushConstants(c, computePipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT,
                                    0, sizeof(pc), &pc);
                 vkCmdDispatch(c, groupCountX, groupCountY, 1);
@@ -4769,6 +4844,32 @@ int vkengine_attach_script(void* handle, int slot, const char* src) {
 
 void vkengine_set_light(void* handle, float x, float y, float z) {
     if (handle) static_cast<VulkanRayTracer*>(handle)->bridgeSetLight(x, y, z);
+}
+
+void vkengine_set_material(void* handle, int slot, float r, float g, float b, float metallic,
+                           float roughness, float er, float eg, float eb) {
+    if (handle)
+        static_cast<VulkanRayTracer*>(handle)->bridgeSetMaterial(slot, r, g, b, metallic,
+                                                                 roughness, er, eg, eb);
+}
+
+void vkengine_remove_mesh(void* handle, int slot) {
+    if (handle) static_cast<VulkanRayTracer*>(handle)->bridgeRemoveMesh(slot);
+}
+
+void vkengine_detach_script(void* handle, int slot) {
+    if (handle) static_cast<VulkanRayTracer*>(handle)->bridgeDetachScript(slot);
+}
+
+void vkengine_set_render_params(void* handle, int max_bounces, int rt_fallbacks, float exposure,
+                                float light_scale) {
+    if (handle)
+        static_cast<VulkanRayTracer*>(handle)->bridgeSetRenderParams(max_bounces, rt_fallbacks,
+                                                                     exposure, light_scale);
+}
+
+void vkengine_reset_accumulation(void* handle) {
+    if (handle) static_cast<VulkanRayTracer*>(handle)->bridgeResetAccumulation();
 }
 
 const char* vkengine_last_error(void* handle) {

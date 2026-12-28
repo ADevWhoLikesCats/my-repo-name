@@ -39,6 +39,11 @@ layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outContactShadow
 
 const float kMaxContactDist = 1.6;
 const int kMaxHzbSteps = 20;
+// Stratified samples over the area light per pixel per frame. Without this the
+// pass is 1-sample Monte Carlo and needs temporal accumulation to converge; any
+// moving geometry resets accumulation, leaving grainy shadows.
+const int kLightGrid = 3;
+const int kLightSamples = kLightGrid * kLightGrid;
 
 uint rngState;
 float rnd() {
@@ -78,81 +83,96 @@ void main() {
     float z0 = worldDepth.w;
     vec3 N = normalize(texelFetch(gNormalRough, px, 0).xyz);
 
-    // Sample a point on the rectangular area light (temporally jittered).
-    vec3 lightTarget = light.origin.xyz + light.edgeU.xyz * rnd() + light.edgeV.xyz * rnd();
-    vec3 toL = lightTarget - worldPos;
-    float distToLight = length(toL);
-    vec3 L = toL / max(distToLight, 1e-6);
-
-    if (dot(N, L) <= 0.0 || abs(dot(light.normal.xyz, -L)) <= 1e-4) {
-        imageStore(outContactShadow, px, vec4(0.0, 1.0, 0.0, 1.0));
-        return;
-    }
-
-    float maxDist = min(distToLight - 0.01, kMaxContactDist);
-    bool reachesLight = (distToLight - 0.01 <= kMaxContactDist);
-
     vec3 viewOrigin = (frame.view * vec4(worldPos + N * max(0.008 * z0, 0.01), 1.0)).xyz;
-    vec3 viewDir = normalize(mat3(frame.view) * L);
-
-    vec2 res = vec2(width, height);
     int maxMip = max(int(frame.hzbParams.z) - 1, 0);
 
-    // Convert view-space ray to a screen-space + linear-Z parametric march
-    // using HZB min-Z skipping.
-    int mip = 0;
-    float baseStep = max(0.018 * maxDist, 0.015);
-    float t = baseStep * (0.5 + 0.5 * rnd());
+    // Cranley-Patterson rotation of the stratified light grid (per pixel/frame).
+    float offU = rnd();
+    float offV = rnd();
 
-    float visibility = 1.0;
-    float resolved = 0.0;
-    float hitFrac = 1.0;
+    float visSum = 0.0;
+    float resSum = 0.0;
+    float hitSum = 0.0;
 
-    for (int i = 0; i < kMaxHzbSteps; ++i) {
-        if (t >= maxDist) {
-            // Reached the end of contact range: only resolved if the light
-            // itself was within contact range.
-            resolved = reachesLight ? 1.0 : 0.0;
-            break;
+    for (int si = 0; si < kLightSamples; ++si) {
+        int gx = si % kLightGrid;
+        int gy = si / kLightGrid;
+        float u = fract((float(gx) + offU) / float(kLightGrid));
+        float v = fract((float(gy) + offV) / float(kLightGrid));
+        vec3 lightTarget = light.origin.xyz + light.edgeU.xyz * u + light.edgeV.xyz * v;
+        vec3 toL = lightTarget - worldPos;
+        float distToLight = length(toL);
+        vec3 L = toL / max(distToLight, 1e-6);
+
+        if (dot(N, L) <= 0.0 || abs(dot(light.normal.xyz, -L)) <= 1e-4) {
+            resSum += 1.0; // this light point is behind the surface -> darkened
+            continue;
         }
 
-        vec3 p = viewOrigin + viewDir * t;
-        vec2 uv;
-        float rayZ;
-        if (!projectViewToUvDepth(p, uv, rayZ)) {
-            // Ray exited the camera frustum -> let off-screen RT resolve it.
-            resolved = 0.0;
-            break;
-        }
+        float maxDist = min(distToLight - 0.01, kMaxContactDist);
+        bool reachesLight = (distToLight - 0.01 <= kMaxContactDist);
 
-        float sceneZ = textureLod(hzbTex, uv, float(mip)).r;
-        float stepScale = float(1 << mip);
+        vec3 viewDir = normalize(mat3(frame.view) * L);
+        int mip = 0;
+        float baseStep = max(0.018 * maxDist, 0.015);
+        float t = baseStep * (0.5 + 0.5 * rnd());
 
-        if (sceneZ < 1e5 && rayZ > sceneZ) {
-            if (mip == 0) {
-                float thickness = rayZ - sceneZ;
-                float maxThickness = max(0.10, 0.045 * z0);
-                if (thickness > 0.008 && thickness < maxThickness) {
-                    // Valid screen-space contact occluder.
-                    float edgeFade = 1.0 - max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
-                    float conf = clamp(edgeFade / 0.08, 0.0, 1.0);
-                    visibility = 1.0 - conf;
-                    resolved = conf;
-                    hitFrac = t / maxDist;
-                    break;
-                }
-                // Passed behind thin geometry; step slightly forward.
-                t += baseStep;
-            } else {
-                // Drop down one HZB mip level to refine the intersection.
-                --mip;
+        float visibility = 1.0;
+        float resolved = 0.0;
+
+        for (int i = 0; i < kMaxHzbSteps; ++i) {
+            if (t >= maxDist) {
+                // Reached the end of contact range: only resolved if the light
+                // itself was within contact range.
+                resolved = reachesLight ? 1.0 : 0.0;
+                break;
             }
-        } else {
-            // Safe to advance and step up in the HZB pyramid.
-            t += baseStep * stepScale;
-            mip = min(mip + 1, min(maxMip, 4));
+
+            vec3 p = viewOrigin + viewDir * t;
+            vec2 uv;
+            float rayZ;
+            if (!projectViewToUvDepth(p, uv, rayZ)) {
+                // Ray exited the camera frustum -> let off-screen RT resolve it.
+                resolved = 0.0;
+                break;
+            }
+
+            float sceneZ = textureLod(hzbTex, uv, float(mip)).r;
+            float stepScale = float(1 << mip);
+
+            if (sceneZ < 1e5 && rayZ > sceneZ) {
+                if (mip == 0) {
+                    float thickness = rayZ - sceneZ;
+                    float maxThickness = max(0.10, 0.045 * z0);
+                    if (thickness > 0.008 && thickness < maxThickness) {
+                        // Valid screen-space contact occluder.
+                        float edgeFade = 1.0 - max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
+                        float conf = clamp(edgeFade / 0.08, 0.0, 1.0);
+                        visibility = 1.0 - conf;
+                        resolved = conf;
+                        break;
+                    }
+                    // Passed behind thin geometry; step slightly forward.
+                    t += baseStep;
+                } else {
+                    // Drop down one HZB mip level to refine the intersection.
+                    --mip;
+                }
+            } else {
+                // Safe to advance and step up in the HZB pyramid.
+                t += baseStep * stepScale;
+                mip = min(mip + 1, min(maxMip, 4));
+            }
         }
+
+        visSum += visibility;
+        resSum += resolved;
+        hitSum += (visibility < 1.0) ? 1.0 : 0.0;
     }
 
+    float invSamples = 1.0 / float(kLightSamples);
+    float visibility = visSum * invSamples;
+    float resolved = resSum * invSamples;
+    float hitFrac = hitSum * invSamples;
     imageStore(outContactShadow, px, vec4(visibility, resolved, hitFrac, 1.0));
 }

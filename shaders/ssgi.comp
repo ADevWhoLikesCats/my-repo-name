@@ -33,7 +33,9 @@ layout(set = 0, binding = 5) uniform sampler2D hzbTex;         // nearest sample
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outSsgi;
 
 const float PI = 3.14159265359;
-const int kRays = 1;
+// Stratified hemisphere rays per pixel per frame (1-sample SSGI needs temporal
+// accumulation, which moving geometry resets -> otherwise noisy shadows).
+const int kRays = 4;
 const int kMaxHzbSteps = 16;
 const float kMaxGiDist = 5.0;
 
@@ -51,9 +53,7 @@ void buildONB(vec3 N, out vec3 T, out vec3 B) {
     B = cross(N, T);
 }
 
-vec3 sampleCosineHemisphere(vec3 N) {
-    float u1 = rnd();
-    float u2 = rnd();
+vec3 sampleCosineHemisphere(vec3 N, float u1, float u2) {
     float r = sqrt(u1);
     float phi = 2.0 * PI * u2;
     vec3 local = vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u1)));
@@ -99,8 +99,11 @@ void main() {
     vec3 radSum = vec3(0.0);
     float resolvedSum = 0.0;
 
+    float rayJitter = rnd();
     for (int r = 0; r < kRays; ++r) {
-        vec3 rayWorld = sampleCosineHemisphere(N);
+        float u1 = (float(r) + rayJitter) / float(kRays);
+        float u2 = fract(rayJitter + float(r) * 0.61803398875);
+        vec3 rayWorld = sampleCosineHemisphere(N, u1, u2);
         vec3 viewDir = normalize(mat3(frame.view) * rayWorld);
 
         int mip = 0;
@@ -141,14 +144,21 @@ void main() {
         }
 
         if (hit) {
-            vec2 border = smoothstep(vec2(0.0), vec2(0.07), hitUv) *
-                          smoothstep(vec2(0.0), vec2(0.07), vec2(1.0) - hitUv);
-            float conf = border.x * border.y;
-            vec3 rad = textureLod(directLightTex, hitUv, 0.0).rgb;
-            float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
-            if (lum > 8.0) rad *= 8.0 / lum;
-            radSum += rad * conf;
-            resolvedSum += conf;
+            // Skip hits on emissive geometry (the light rig): direct lighting
+            // already accounts for it, so counting it as indirect radiance
+            // shows up as bright fireflies wherever a GI ray clips the light.
+            ivec2 hitPx = ivec2(hitUv * vec2(frame.params.xy));
+            vec4 hitEm = texelFetch(gEmissive, hitPx, 0);
+            if (hitEm.a < 1.5) {
+                vec2 border = smoothstep(vec2(0.0), vec2(0.07), hitUv) *
+                              smoothstep(vec2(0.0), vec2(0.07), vec2(1.0) - hitUv);
+                float conf = border.x * border.y;
+                vec3 rad = textureLod(directLightTex, hitUv, 0.0).rgb;
+                float lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+                if (lum > 4.0) rad *= 4.0 / lum;
+                radSum += rad * conf;
+                resolvedSum += conf;
+            }
         }
     }
 

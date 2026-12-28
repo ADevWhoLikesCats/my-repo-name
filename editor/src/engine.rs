@@ -17,6 +17,14 @@ type AttachScriptFn =
     unsafe extern "C" fn(*mut c_void, i32, *const std::os::raw::c_char) -> i32;
 type LastErrorFn = unsafe extern "C" fn(*mut c_void) -> *const std::os::raw::c_char;
 type SetLightFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32);
+type SetMaterialFn = unsafe extern "C" fn(
+    *mut c_void, i32, f32, f32, f32, f32, f32, f32, f32, f32,
+);
+type RemoveMeshFn = unsafe extern "C" fn(*mut c_void, i32);
+type DetachScriptFn = unsafe extern "C" fn(*mut c_void, i32);
+type SetRenderParamsFn = unsafe extern "C" fn(*mut c_void, i32, i32, f32, f32);
+type ResetAccumFn = unsafe extern "C" fn(*mut c_void);
+type SceneResetFn = unsafe extern "C" fn(*mut c_void);
 type StepFn = unsafe extern "C" fn(
     *mut c_void,
     f32, // dt
@@ -36,6 +44,12 @@ struct Syms {
     attach_script: AttachScriptFn,
     last_error: LastErrorFn,
     set_light: SetLightFn,
+    set_material: SetMaterialFn,
+    remove_mesh: RemoveMeshFn,
+    detach_script: DetachScriptFn,
+    set_render_params: SetRenderParamsFn,
+    reset_accum: ResetAccumFn,
+    scene_reset: SceneResetFn,
     step: StepFn,
 }
 
@@ -47,6 +61,12 @@ pub struct Engine {
     attach_script: AttachScriptFn,
     last_error: LastErrorFn,
     set_light: SetLightFn,
+    set_material: SetMaterialFn,
+    remove_mesh: RemoveMeshFn,
+    detach_script: DetachScriptFn,
+    set_render_params: SetRenderParamsFn,
+    reset_accum: ResetAccumFn,
+    scene_reset: SceneResetFn,
     step: StepFn,
     pub width: i32,
     pub height: i32,
@@ -95,7 +115,34 @@ unsafe fn open_library() -> Option<(libloading::Library, Syms)> {
                 Ok(s) => *s,
                 Err(_) => continue,
             };
-            Syms { create, destroy, add_mesh, attach_script, last_error, set_light, step }
+            let set_material = match lib.get::<SetMaterialFn>(b"vkengine_set_material\0") {
+                Ok(s) => *s,
+                Err(_) => continue,
+            };
+            let remove_mesh = match lib.get::<RemoveMeshFn>(b"vkengine_remove_mesh\0") {
+                Ok(s) => *s,
+                Err(_) => continue,
+            };
+            let detach_script = match lib.get::<DetachScriptFn>(b"vkengine_detach_script\0") {
+                Ok(s) => *s,
+                Err(_) => continue,
+            };
+            let set_render_params = match lib.get::<SetRenderParamsFn>(b"vkengine_set_render_params\0") {
+                Ok(s) => *s,
+                Err(_) => continue,
+            };
+            let reset_accum = match lib.get::<ResetAccumFn>(b"vkengine_reset_accumulation\0") {
+                Ok(s) => *s,
+                Err(_) => continue,
+            };
+            let scene_reset = match lib.get::<SceneResetFn>(b"vkengine_scene_reset\0") {
+                Ok(s) => *s,
+                Err(_) => continue,
+            };
+            Syms {
+                create, destroy, add_mesh, attach_script, last_error, set_light, set_material,
+                remove_mesh, detach_script, set_render_params, reset_accum, scene_reset, step,
+            }
         };
         return Some((lib, syms));
     }
@@ -118,6 +165,12 @@ impl Engine {
             attach_script: syms.attach_script,
             last_error: syms.last_error,
             set_light: syms.set_light,
+            set_material: syms.set_material,
+            remove_mesh: syms.remove_mesh,
+            detach_script: syms.detach_script,
+            set_render_params: syms.set_render_params,
+            reset_accum: syms.reset_accum,
+            scene_reset: syms.scene_reset,
             step: syms.step,
             width: 0,
             height: 0,
@@ -195,6 +248,66 @@ impl Engine {
     /// Move the key area light (editor light gizmo).
     pub fn set_light(&mut self, pos: [f32; 3]) {
         unsafe { (self.set_light)(self.handle, pos[0], pos[1], pos[2]) };
+    }
+
+    /// Set per-mesh PBR material (albedo / metallic / roughness / emission).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_material(
+        &mut self,
+        slot: i32,
+        albedo: [f32; 3],
+        metallic: f32,
+        roughness: f32,
+        emission: [f32; 3],
+    ) {
+        unsafe {
+            (self.set_material)(
+                self.handle,
+                slot,
+                albedo[0],
+                albedo[1],
+                albedo[2],
+                metallic,
+                roughness,
+                emission[0],
+                emission[1],
+                emission[2],
+            )
+        };
+    }
+
+    pub fn remove_mesh(&mut self, slot: i32) {
+        unsafe { (self.remove_mesh)(self.handle, slot) };
+    }
+
+    pub fn detach_script(&mut self, slot: i32) {
+        unsafe { (self.detach_script)(self.handle, slot) };
+    }
+
+    pub fn set_render_params(
+        &mut self,
+        max_bounces: i32,
+        rt_fallbacks: bool,
+        exposure: f32,
+        light_scale: f32,
+    ) {
+        unsafe {
+            (self.set_render_params)(
+                self.handle,
+                max_bounces,
+                if rt_fallbacks { 1 } else { 0 },
+                exposure,
+                light_scale,
+            )
+        };
+    }
+
+    pub fn reset_accumulation(&mut self) {
+        unsafe { (self.reset_accum)(self.handle) };
+    }
+
+    pub fn scene_reset(&mut self) {
+        unsafe { (self.scene_reset)(self.handle) };
     }
 
     pub fn last_error(&self) -> String {

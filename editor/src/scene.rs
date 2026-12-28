@@ -70,11 +70,8 @@ pub fn inspector_rows(node: &OutlinerNode) -> Vec<(&'static str, &'static str, S
             ("RENDER", "Quality", "preset controlled".into()),
         ],
         NodeKind::Mesh => vec![
-            ("SCRIPT", "Attached", "Spin.lua".into()),
-            ("SCRIPT", "Lifecycle", "Start() / Update(dt)".into()),
-            ("SCRIPT", "API", "this.rotate / set_rotation / set_position".into()),
             ("MESH", "Primitive", "cube".into()),
-            ("MESH", "Scale", "1 × 1 × 1".into()),
+            ("MESH", "Shading", "PBR + contact shadows".into()),
         ],
         NodeKind::Baseplate => vec![
             ("TRANSFORM", "Position", "0.00, 0.00, 0.00".into()),
